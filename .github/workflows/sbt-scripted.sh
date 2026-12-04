@@ -7,7 +7,7 @@ set -x
 # `scriptedSbt` is `(pluginCrossBuild / sbtVersion).value`, so the Scala 2.12 axis launches
 # sbt 1.x and the Scala 3 axis launches sbt 2.x. Each axis names its own scripted test
 # explicitly rather than running bare `scripted`, so an axis never tries to boot the other
-# series' sbt.
+# series' sbt. Each series has a test for the default settings and a test that publishes to a fake GitHub API server.
 #
 # Usage: sbt-scripted.sh <scala-version> <sbt-series: sbt1|sbt2>
 
@@ -20,16 +20,16 @@ scala_version="$1"
 sbt_series="$2"
 
 if [ "$sbt_series" == "sbt2" ]; then
-  scripted_test="sbt-github-pages/sbt-2-defaults"
+  scripted_tests="sbt-github-pages/sbt-2-defaults sbt-github-pages/sbt-2-publish"
 elif [ "$sbt_series" == "sbt1" ]; then
-  scripted_test="sbt-github-pages/sbt-1-defaults"
+  scripted_tests="sbt-github-pages/sbt-1-defaults sbt-github-pages/sbt-1-publish"
 else
   echo "Unknown sbt series: ${sbt_series}. It must be either sbt1 or sbt2."
   exit 1
 fi
 
 echo "============================================"
-echo "Scripted test: Scala ${scala_version} (${sbt_series}) - ${scripted_test}"
+echo "Scripted test: Scala ${scala_version} (${sbt_series}) - ${scripted_tests}"
 echo "--------------------------------------------"
 java -version
 
@@ -38,7 +38,7 @@ sbt \
   -J-Xmx2048m \
   "++${scala_version}" \
   clean \
-  "scripted ${scripted_test}"
+  "scripted ${scripted_tests}"
 
 echo "============================================"
 echo "Scripted test: Done"

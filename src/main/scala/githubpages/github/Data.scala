@@ -101,8 +101,8 @@ object Data {
     * so the tree is built incrementally with one request for each batch.
     *
     * @param maxEntries the max number of tree entries in one request. A value less than 1 is treated as 1.
-    * @param maxBytes the max estimated size in bytes of the tree entries in one request.
-    *                 An entry bigger than this is sent alone in its own request.
+    * @param maxBytes the max size in bytes of the JSON body of one request.
+    *                 An entry that does not fit in this size is sent alone in its own request.
     */
   final case class TreeBatchConfig(maxEntries: Int, maxBytes: Int)
 

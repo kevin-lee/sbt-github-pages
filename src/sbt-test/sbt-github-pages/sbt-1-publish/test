@@ -1,0 +1,13 @@
+# Publish with gitHubPagesPublishTreeBatchMaxEntries := 2 (set in build.sbt)
+> resetFakeGitHub
+> publishToGitHubPages
+> checkBatchedByMaxEntries
+
+# Publish with gitHubPagesPublishTreeBatchMaxBytes := 1200
+> set gitHubPagesPublishTreeBatchMaxEntries := 100
+> set gitHubPagesPublishTreeBatchMaxBytes := 1200
+> resetFakeGitHub
+> publishToGitHubPages
+> checkBatchedByMaxBytes
+
+> stopFakeGitHub

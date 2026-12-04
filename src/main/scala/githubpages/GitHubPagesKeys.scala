@@ -97,8 +97,8 @@ trait GitHubPagesKeys extends GitHubPagesKeysCompat {
 
   lazy val gitHubPagesPublishTreeBatchMaxBytes: SettingKey[Int] =
     settingKey[Int](
-      "The max estimated size in bytes of the files in one GitHub API request to create the Git tree " +
-        "when publishing to GitHub Pages. A file bigger than this is sent alone in its own request. " +
+      "The max size in bytes of the JSON body of one GitHub API request to create the Git tree " +
+        "when publishing to GitHub Pages. A file that does not fit in this size is sent alone in its own request. " +
         s"(default: ${GitHubApi.defaultTreeBatchMaxBytes})"
     )
 

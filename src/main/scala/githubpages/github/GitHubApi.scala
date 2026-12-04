@@ -14,6 +14,8 @@ import github4s.http.HttpClient
 import github4s.interpreters.StaticAccessToken
 import github4s.{GHError, GHResponse, GithubClient, GithubConfig}
 import githubpages.github.Data.{CommitInfo, GitHubApiConfig}
+import io.circe.syntax.*
+import io.circe.{Json, Printer}
 import loggerf.core.Log
 import loggerf.syntax.all.*
 import org.http4s.client.Client
@@ -49,37 +51,47 @@ object GitHubApi {
   val defaultTreeBatchConfig: Data.TreeBatchConfig =
     Data.TreeBatchConfig(defaultTreeBatchMaxEntries, defaultTreeBatchMaxBytes)
 
-  /* The estimated size of one tree entry in the "Create a tree" request body.
-   * It counts the path and the content (or the sha) plus the JSON field names and the mode and the type.
-   */
-  private[github] val treeEntryOverheadBytes: Int = 64
+  /* github4s sends the request body with this printer. */
+  private val requestBodyPrinter: Printer = Printer.noSpaces.copy(dropNullValues = true)
 
+  private def jsonBytes(json: Json): Int = requestBodyPrinter.print(json).getBytes(StandardCharsets.UTF_8).length
+
+  /* The size of the "Create a tree" request body without the tree entries.
+   * i.e. {"tree":[],"base_tree":"<sha>"}
+   * It uses a 64-character sha so it also covers a repository that uses SHA-256.
+   */
+  private[github] val treeRequestOverheadBytes: Int = {
+    import github4s.Encoders.*
+    jsonBytes(NewTreeRequest(List.empty[TreeData], ("0" * 64).some).asJson)
+  }
+
+  /* The size of one tree entry in the "Create a tree" request body.
+   * It is the UTF-8 byte length of the entry's JSON (with escaped characters) plus 1 for the comma between entries.
+   */
   private[github] def treeDataSize(treeData: TreeData): Int = {
-    val valueSize = treeData match {
-      case TreeDataBlob(_, _, _, content) => content.getBytes(StandardCharsets.UTF_8).length
-      case TreeDataSha(_, _, _, sha) => sha.length
-    }
-    treeData.path.getBytes(StandardCharsets.UTF_8).length + valueSize + treeEntryOverheadBytes
+    import github4s.Encoders.*
+    jsonBytes(treeData.asJson) + 1
   }
 
   /** Splits the tree entries into batches in the same order.
-    * Each batch has at most `maxEntries` entries, and the total `treeDataSize` of each batch is at most `maxBytes`
-    * unless the batch has only one entry.
+    * Each batch has at most `maxEntries` entries.
+    * The size of the request body for each batch (`treeRequestOverheadBytes` plus the `treeDataSize` of each entry)
+    * is at most `maxBytes` unless the batch has only one entry.
     */
   def batchTreeData(treeData: List[TreeData], treeBatchConfig: Data.TreeBatchConfig): List[NonEmptyList[TreeData]] = {
     val maxEntries = treeBatchConfig.maxEntries.max(1)
-    val maxBytes   = treeBatchConfig.maxBytes
+    val maxBytes   = treeBatchConfig.maxBytes.toLong
 
     final case class Batch(entriesReversed: NonEmptyList[TreeData], count: Int, bytes: Long)
 
     val batchesReversed = treeData.foldLeft(List.empty[Batch]) { (acc, entry) =>
       val size = treeDataSize(entry).toLong
       acc match {
-        case current :: rest if current.count < maxEntries && current.bytes + size <= maxBytes.toLong =>
+        case current :: rest if current.count < maxEntries && current.bytes + size <= maxBytes =>
           Batch(entry :: current.entriesReversed, current.count + 1, current.bytes + size) :: rest
 
         case _ =>
-          Batch(NonEmptyList.one(entry), 1, size) :: acc
+          Batch(NonEmptyList.one(entry), 1, treeRequestOverheadBytes.toLong + size) :: acc
       }
     }
     batchesReversed.reverse.map(_.entriesReversed.reverse)
