@@ -96,6 +96,16 @@ object Data {
 
   final case class BlobConfig(acceptedExtensions: Set[String], maxLength: Int)
 
+  /** How to split the tree entries into batches when creating the tree.
+    * GitHub fails with 422 ("Sorry, your request timed out") if one "Create a tree" request is too large,
+    * so the tree is built incrementally with one request for each batch.
+    *
+    * @param maxEntries the max number of tree entries in one request. A value less than 1 is treated as 1.
+    * @param maxBytes the max estimated size in bytes of the tree entries in one request.
+    *                 An entry bigger than this is sent alone in its own request.
+    */
+  final case class TreeBatchConfig(maxEntries: Int, maxBytes: Int)
+
   final case class IsText(blobConfig: BlobConfig) extends ((File, Array[Byte]) => Boolean) {
 
     @SuppressWarnings(Array("org.wartremover.warts.PlatformDefault"))

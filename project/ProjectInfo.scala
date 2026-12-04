@@ -91,6 +91,8 @@ object ProjectInfo {
 
     lazy val cats        = "org.typelevel" %% "cats-core"    % props.CatsVersion
     lazy val catsEffect  = "org.typelevel" %% "cats-effect"  % props.CatsEffectVersion
+
+    lazy val catsEffectTestkit = "org.typelevel" %% "cats-effect-testkit" % props.CatsEffectVersion % Test
     lazy val github4s    = "com.47deg"     %% "github4s"     % props.Github4sVersion
     lazy val circeParser = "io.circe"      %% "circe-parser" % props.CirceVersion
 
@@ -117,6 +119,7 @@ object ProjectInfo {
         loggerFCatsEffect,
         loggerFSbtLogging,
         extrasCats,
+        catsEffectTestkit,
       ) ++ hedgehogLibs
   }
 
