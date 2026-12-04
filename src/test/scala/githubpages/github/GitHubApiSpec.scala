@@ -43,6 +43,19 @@ object GitHubApiSpec extends Properties {
     ),
     property("batchTreeData starts a new batch only when the next entry does not fit", testBatchTreeDataIsGreedy),
     property("batchTreeData treats maxEntries less than 1 as 1", testBatchTreeDataMaxEntriesLessThanOne),
+    property(
+      "batchTreeData puts each entry in its own batch when maxBytes is less than 1",
+      testBatchTreeDataMaxBytesLessThanOne,
+    ),
+    property(
+      "batchTreeData keeps the real JSON request body of each batch within maxBytes unless the batch has only one entry",
+      testBatchTreeDataRealRequestBodyWithinMaxBytes,
+    ),
+    example("treeDataSize counts the JSON of a blob entry with plain text", testTreeDataSizePlainText),
+    example("treeDataSize counts the escaped JSON of quotes, backslashes and newlines", testTreeDataSizeEscapedText),
+    example("treeDataSize counts a control character as its 6-byte JSON escape", testTreeDataSizeControlCharacter),
+    example("treeDataSize counts multi-byte characters in UTF-8 bytes, not chars", testTreeDataSizeMultiByte),
+    example("treeDataSize counts the JSON of a sha entry", testTreeDataSizeSha),
     example(
       "commitAndPush0 creates the tree in batches and each batch uses the previous tree as its base_tree",
       testCommitAndPushInBatches,
@@ -226,7 +239,9 @@ object GitHubApiSpec extends Properties {
       maxBytes   <- Gen.int(Range.linear(1, 5000))
     } yield Data.TreeBatchConfig(maxEntries, maxBytes)
 
-  private def batchSize(batch: NonEmptyList[TreeData]): Long = batch.toList.map(GitHubApi.treeDataSize(_).toLong).sum
+  /* The size of the request body for the batch that batchTreeData uses. */
+  private def batchSize(batch: NonEmptyList[TreeData]): Long =
+    GitHubApi.treeRequestOverheadBytes.toLong + batch.toList.map(GitHubApi.treeDataSize(_).toLong).sum
 
   def testBatchTreeDataEmpty: Result =
     GitHubApi.batchTreeData(List.empty[TreeData], GitHubApi.defaultTreeBatchConfig) ====
@@ -288,6 +303,113 @@ object GitHubApiSpec extends Properties {
       maxEntries <- Gen.int(Range.linear(0, -100)).log("maxEntries")
     } yield GitHubApi.batchTreeData(treeData, Data.TreeBatchConfig(maxEntries, Int.MaxValue)) ====
       treeData.map(NonEmptyList.one)
+
+  def testBatchTreeDataMaxBytesLessThanOne: Property =
+    for {
+      treeData <- genTreeDataList.log("treeData")
+      maxBytes <- Gen.int(Range.linear(0, -100)).log("maxBytes")
+    } yield GitHubApi.batchTreeData(treeData, Data.TreeBatchConfig(Int.MaxValue, maxBytes)) ====
+      treeData.map(NonEmptyList.one)
+
+  /* Text that JSON has to escape or that has multi-byte characters in UTF-8. */
+  private def genJsonSensitiveText(maxPieces: Int): Gen[String] =
+    Gen
+      .frequency1(
+        3 -> Gen.string(Gen.alphaNum, Range.linear(1, 20)),
+        1 -> Gen.element1("\"", "\\", "\n", "\r", "\t", "\u0000", "\u0001", "\u001f", "/"),
+        1 -> Gen.element1("한글", "日本語", "é", "😀", "\u2028"),
+        1 -> Gen.string(Gen.unicode, Range.linear(1, 10)),
+      )
+      .list(Range.linear(0, maxPieces))
+      .map(_.mkString)
+
+  private def genJsonSensitiveTreeData: Gen[TreeData] =
+    for {
+      path    <- genJsonSensitiveText(5).map(text => s"dir/$text.html")
+      isBlob  <- Gen.boolean
+      content <- genJsonSensitiveText(50)
+      sha     <- Gen.string(Gen.hexit, Range.singleton(40))
+    } yield
+      if (isBlob) TreeDataBlob(path, GitHubApi.blobMode, GitHubApi.blobType, content): TreeData
+      else TreeDataSha(path, GitHubApi.blobMode, GitHubApi.blobType, sha): TreeData
+
+  /* The same JSON request body that github4s sends for "Create a tree". */
+  private def realTreeRequestBodyBytes(batch: NonEmptyList[TreeData], baseTree: Option[String]): Long = {
+    import github4s.Encoders.*
+    import io.circe.Printer
+    import io.circe.syntax.*
+    Printer
+      .noSpaces
+      .copy(dropNullValues = true)
+      .print(NewTreeRequest(batch.toList, baseTree).asJson)
+      .getBytes(java.nio.charset.StandardCharsets.UTF_8)
+      .length
+      .toLong
+  }
+
+  def testBatchTreeDataRealRequestBodyWithinMaxBytes: Property =
+    for {
+      treeData <- genJsonSensitiveTreeData.list(Range.linear(0, 50)).log("treeData")
+      maxBytes <- Gen.int(Range.linear(100, 20000)).log("maxBytes")
+      baseTree <- Gen.string(Gen.hexit, Range.singleton(40)).option.log("baseTree")
+    } yield {
+      val batches = GitHubApi.batchTreeData(treeData, Data.TreeBatchConfig(Int.MaxValue, maxBytes))
+      Result.all(
+        batches.map { batch =>
+          val bodyBytes = realTreeRequestBodyBytes(batch, baseTree)
+          Result
+            .assert(batch.length === 1 || bodyBytes <= maxBytes.toLong)
+            .log(s"real body bytes: ${bodyBytes.toString}, entries: ${batch.length.toString}")
+        }
+      )
+    }
+
+  private def utf8Length(s: String): Int = s.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+
+  /* treeDataSize is the size of the entry's JSON plus 1 byte for the comma between entries. */
+  private def expectedSize(expectedJson: String): Int = utf8Length(expectedJson) + 1
+
+  def testTreeDataSizePlainText: Result =
+    GitHubApi.treeDataSize(TreeDataBlob("index.html", "100644", "blob", "Hello")) ====
+      expectedSize("""{"path":"index.html","mode":"100644","type":"blob","content":"Hello"}""")
+
+  def testTreeDataSizeEscapedText: Result = {
+    /* content: a"b\c<newline>d */
+    val content = "a\"b\\c\nd"
+    /* JSON: a\"b\\c\nd */
+    val json    = "{\"path\":\"index.html\",\"mode\":\"100644\",\"type\":\"blob\",\"content\":\"a\\\"b\\\\c\\nd\"}"
+    Result.all(
+      List(
+        GitHubApi.treeDataSize(TreeDataBlob("index.html", "100644", "blob", content)) ==== expectedSize(json),
+        (utf8Length(json) - utf8Length(content) ==== 67).log("Escaping adds 3 bytes to the 64 bytes of fixed JSON"),
+      )
+    )
+  }
+
+  def testTreeDataSizeControlCharacter: Result = {
+    val content = "\u0001"
+    val json    = "{\"path\":\"a.html\",\"mode\":\"100644\",\"type\":\"blob\",\"content\":\"" + "\\" + "u0001\"}"
+    GitHubApi.treeDataSize(TreeDataBlob("a.html", "100644", "blob", content)) ==== expectedSize(json)
+  }
+
+  def testTreeDataSizeMultiByte: Result = {
+    val path    = "문서/한글.html"
+    val content = "안녕 😀"
+    val json    = s"""{"path":"$path","mode":"100644","type":"blob","content":"$content"}"""
+    val size    = GitHubApi.treeDataSize(TreeDataBlob(path, "100644", "blob", content))
+    Result.all(
+      List(
+        size ==== expectedSize(json),
+        Result.assert(size > json.length + 1).log("UTF-8 bytes must be more than the number of chars"),
+      )
+    )
+  }
+
+  def testTreeDataSizeSha: Result = {
+    val sha = "0123456789abcdef0123456789abcdef01234567"
+    GitHubApi.treeDataSize(TreeDataSha("images/logo.png", "100644", "blob", sha)) ====
+      expectedSize(s"""{"path":"images/logo.png","mode":"100644","type":"blob","sha":"$sha"}""")
+  }
 
   private def pageFiles(count: Int): List[(String, Array[Byte])] =
     (1 to count).toList.map(n => f"pages/page-$n%03d.html" -> s"<html><body>Page $n</body></html>".getBytes("UTF-8"))
