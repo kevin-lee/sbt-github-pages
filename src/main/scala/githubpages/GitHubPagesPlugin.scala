@@ -7,6 +7,7 @@ import effectie.core.Fx
 import effectie.syntax.all.*
 import extras.cats.syntax.either.*
 import filef.FileF
+import github4s.GithubConfig
 import github4s.domain.Ref
 import githubpages.github.Data.GitHubApiConfig
 import githubpages.github.{Data, GitHubApi, GitHubError}
@@ -337,6 +338,12 @@ object GitHubPagesPlugin extends AutoPlugin {
       import effectie.instances.ce3.fx.ioFx
 
       implicit val log: CanLog = new SbtLogger(streams.value.log)
+
+      /* `GitHubApi.doesBranchExist` takes an implicit GithubConfig.
+       * Without this, it uses the implicit GithubConfig.default from github4s,
+       * so it ignores gitHubPagesGitHubBaseUrl and gitHubPagesGitHubHeaders.
+       */
+      implicit val githubConfig: GithubConfig = GitHubApiConfig.toGithubConfig(gitHubApiConfig)
 
       if (gitHubToken.nonEmpty) {
         val requestTimeout           = gitHubPagesPublishRequestTimeout.value
