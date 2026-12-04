@@ -1,7 +1,7 @@
 package githubpages.github
 
 import cats.*
-import cats.data.{EitherT, NonEmptyVector}
+import cats.data.{EitherT, NonEmptyList, NonEmptyVector}
 import cats.effect.{Concurrent, Temporal}
 import cats.syntax.all.*
 import effectie.core.Fx
@@ -42,6 +42,48 @@ object GitHubApi {
   val defaultBlobConfig: Data.BlobConfig = Data.BlobConfig(defaultTextExtensions, defaultMaximumLength)
 
   def buildIsText(blobConfig: Data.BlobConfig): Data.IsText = Data.IsText(blobConfig)
+
+  val defaultTreeBatchMaxEntries: Int = 500
+  val defaultTreeBatchMaxBytes: Int   = 1024 * 1024
+
+  val defaultTreeBatchConfig: Data.TreeBatchConfig =
+    Data.TreeBatchConfig(defaultTreeBatchMaxEntries, defaultTreeBatchMaxBytes)
+
+  /* The estimated size of one tree entry in the "Create a tree" request body.
+   * It counts the path and the content (or the sha) plus the JSON field names and the mode and the type.
+   */
+  private[github] val treeEntryOverheadBytes: Int = 64
+
+  private[github] def treeDataSize(treeData: TreeData): Int = {
+    val valueSize = treeData match {
+      case TreeDataBlob(_, _, _, content) => content.getBytes(StandardCharsets.UTF_8).length
+      case TreeDataSha(_, _, _, sha) => sha.length
+    }
+    treeData.path.getBytes(StandardCharsets.UTF_8).length + valueSize + treeEntryOverheadBytes
+  }
+
+  /** Splits the tree entries into batches in the same order.
+    * Each batch has at most `maxEntries` entries, and the total `treeDataSize` of each batch is at most `maxBytes`
+    * unless the batch has only one entry.
+    */
+  def batchTreeData(treeData: List[TreeData], treeBatchConfig: Data.TreeBatchConfig): List[NonEmptyList[TreeData]] = {
+    val maxEntries = treeBatchConfig.maxEntries.max(1)
+    val maxBytes   = treeBatchConfig.maxBytes
+
+    final case class Batch(entriesReversed: NonEmptyList[TreeData], count: Int, bytes: Long)
+
+    val batchesReversed = treeData.foldLeft(List.empty[Batch]) { (acc, entry) =>
+      val size = treeDataSize(entry).toLong
+      acc match {
+        case current :: rest if current.count < maxEntries && current.bytes + size <= maxBytes.toLong =>
+          Batch(entry :: current.entriesReversed, current.count + 1, current.bytes + size) :: rest
+
+        case _ =>
+          Batch(NonEmptyList.one(entry), 1, size) :: acc
+      }
+    }
+    batchesReversed.reverse.map(_.entriesReversed.reverse)
+  }
 
   /*
    * https://docs.github.com/en/rest/overview/resources-in-the-rest-api#abuse-rate-limits
@@ -216,6 +258,48 @@ object GitHubApi {
                              )
     } yield response
 
+  /** Builds the tree incrementally as GitHub suggests for a large tree.
+    * It sends one "Create a tree" request for each batch.
+    * The first request uses `baseTreeSha` as its base tree, and each later request uses the tree created by
+    * the request before it. So the last tree has all the entries.
+    * If `baseTreeSha` is `None`, the last tree has only the given entries, so it replaces the whole branch content.
+    */
+  private def createTreeIncrementally[F[_]: Fx: Temporal: Monad: Log](
+    github: GithubAPIs[F],
+    gitHubRepo: Data.GitHubRepo,
+    baseTreeSha: Option[String],
+    treeData: List[TreeData],
+    treeBatchConfig: Data.TreeBatchConfig,
+    headers: Map[String, String],
+  ): EitherT[F, GitHubError, TreeResult] = {
+    val batches     = batchTreeData(treeData, treeBatchConfig)
+    val batchNumber = batches.length
+    batches
+      .zipWithIndex
+      .foldLeftM(none[TreeResult]) {
+        case (previousTree, (batch, index)) =>
+          createTree(github, gitHubRepo, previousTree.map(_.sha).orElse(baseTreeSha), batch.toList, headers)
+            .log(
+              _ =>
+                error(
+                  s"Creating the tree failed at batch ${index + 1}/$batchNumber (${batch.length} entries). " +
+                    "If GitHub says the request timed out, try smaller values for " +
+                    "gitHubPagesPublishTreeBatchMaxEntries and gitHubPagesPublishTreeBatchMaxBytes."
+                ),
+              tree =>
+                debug(
+                  s"Created the tree for batch ${index + 1}/$batchNumber (${batch.length} entries) - tree sha: ${tree.sha}"
+                ),
+            )
+            .map(_.some)
+      }
+      .flatMap(
+        _.fold(createTree(github, gitHubRepo, baseTreeSha, List.empty[TreeData], headers))(tree =>
+          pureOf(tree).rightT[GitHubError]
+        )
+      )
+  }
+
   private def createCommit[F[_]: Fx: Monad: Temporal](
     github: GithubAPIs[F],
     gitHubRepo: Data.GitHubRepo,
@@ -251,6 +335,7 @@ object GitHubApi {
     isText: Data.IsText,
     commitSha: Option[Data.CommitSha],
     headers: Map[String, String],
+    treeBatchConfig: Data.TreeBatchConfig,
   ): EitherT[F, GitHubError, Option[Data.CommitSha]] =
     if (allFiles.isEmpty) {
       pureOf(commitSha).rightT[GitHubError]
@@ -264,7 +349,14 @@ object GitHubApi {
         maybeBaseTreeCommit <- findBaseTreeCommit(github, commitInfo.gitHubRepo, commitSha, headers)
         maybeBaseTreeCommitSha = maybeBaseTreeCommit.map(_.tree.sha)
         treeDataList <- createTreeDataList(github, commitInfo.gitHubRepo, baseDir, allFiles.toList, isText, headers)
-        treeResult   <- createTree(github, commitInfo.gitHubRepo, maybeBaseTreeCommitSha, treeDataList, headers)
+        treeResult   <- createTreeIncrementally(
+                          github,
+                          commitInfo.gitHubRepo,
+                          maybeBaseTreeCommitSha,
+                          treeDataList,
+                          treeBatchConfig,
+                          headers,
+                        )
         refCommit    <- createCommit(
                           github,
                           commitInfo.gitHubRepo,
@@ -287,6 +379,7 @@ object GitHubApi {
     isText: Data.IsText,
     headers: Map[String, String],
     forcePush: Boolean = false,
+    treeBatchConfig: Data.TreeBatchConfig = defaultTreeBatchConfig,
   )(implicit githubConfig: GithubConfig): F[Either[GitHubError, Option[Ref]]] = (for {
     github <- EitherT.rightT[F, GitHubError](GithubClient[F](client, gitHubRepoWithAuth.accessToken.map(_.accessToken)))
     commitInfo = Data.CommitInfo(gitHubRepoWithAuth.gitHubRepo, branch, commitMessage)
@@ -303,7 +396,16 @@ object GitHubApi {
                        debug(s"Files to commit: $message")
                      },
                    )
-    refCommit <- updateCommitFiles(github, commitInfo, baseDir, allFiles, isText, none[Data.CommitSha], headers)
+    refCommit <- updateCommitFiles(
+                   github,
+                   commitInfo,
+                   baseDir,
+                   allFiles,
+                   isText,
+                   none[Data.CommitSha],
+                   headers,
+                   treeBatchConfig,
+                 )
     headRef   <- refCommit.traverse(commitSha =>
                    updateHead(github, gitHubRepoWithAuth.gitHubRepo, branch, commitSha, headers, forcePush)
                  )
@@ -319,9 +421,21 @@ object GitHubApi {
     isText: Data.IsText,
     headers: Map[String, String],
     forcePush: Boolean = false,
+    treeBatchConfig: Data.TreeBatchConfig = defaultTreeBatchConfig,
   )(gitHubApiConfig: GitHubApiConfig): F[Either[GitHubError, Option[Ref]]] = {
     implicit val githubConfig: GithubConfig = GitHubApiConfig.toGithubConfig(gitHubApiConfig)
-    commitAndPush0(client, gitHubRepoWithAuth, branch, baseDir, commitMessage, allDirs, isText, headers, forcePush)
+    commitAndPush0(
+      client,
+      gitHubRepoWithAuth,
+      branch,
+      baseDir,
+      commitMessage,
+      allDirs,
+      isText,
+      headers,
+      forcePush,
+      treeBatchConfig,
+    )
   }
 
   @SuppressWarnings(Array("org.wartremover.warts.ImplicitParameter"))

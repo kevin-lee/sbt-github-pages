@@ -87,6 +87,21 @@ trait GitHubPagesKeys extends GitHubPagesKeysCompat {
       s"The max length of the bytes (Array[Byte]) of the file to commit. If the file byte size is greater than this, Base64 encoded blob is created. (default: ${GitHubApi.defaultMaximumLength})"
     )
 
+  lazy val gitHubPagesPublishTreeBatchMaxEntries: SettingKey[Int] =
+    settingKey[Int](
+      "The max number of files in one GitHub API request to create the Git tree when publishing to GitHub Pages. " +
+        "The tree is built incrementally with one request for each batch of files, " +
+        "because GitHub fails with 422 (request timed out) if one request is too large. " +
+        s"(default: ${GitHubApi.defaultTreeBatchMaxEntries})"
+    )
+
+  lazy val gitHubPagesPublishTreeBatchMaxBytes: SettingKey[Int] =
+    settingKey[Int](
+      "The max estimated size in bytes of the files in one GitHub API request to create the Git tree " +
+        "when publishing to GitHub Pages. A file bigger than this is sent alone in its own request. " +
+        s"(default: ${GitHubApi.defaultTreeBatchMaxBytes})"
+    )
+
   lazy val gitHubPagesPublishCommitMessage: SettingKey[String] =
     settingKey[String](
       "The commit message when publish to GitHub Pages. " +

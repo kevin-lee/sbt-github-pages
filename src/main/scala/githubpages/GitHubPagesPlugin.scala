@@ -55,6 +55,7 @@ object GitHubPagesPlugin extends AutoPlugin {
     isText: Data.IsText,
     headers: Map[String, String],
     forcePush: Boolean,
+    treeBatchConfig: Data.TreeBatchConfig,
   ): F[Either[GitHubError, Option[Ref]]] =
     EitherT(
       FileF.getAllDirsRecursively(
@@ -104,7 +105,8 @@ object GitHubPagesPlugin extends AutoPlugin {
                         dirs,
                         isText,
                         headers,
-                        forcePush
+                        forcePush,
+                        treeBatchConfig,
                       )(gitHubApiConfig)
                     )
         } yield result
@@ -154,6 +156,8 @@ object GitHubPagesPlugin extends AutoPlugin {
     gitHubPagesIgnoreDotDirs                              := true,
     gitHubPagesAcceptedTextExtensions                     := GitHubApi.defaultTextExtensions,
     gitHubPagesAcceptedTextMaxLength                      := GitHubApi.defaultMaximumLength,
+    gitHubPagesPublishTreeBatchMaxEntries                 := GitHubApi.defaultTreeBatchMaxEntries,
+    gitHubPagesPublishTreeBatchMaxBytes                   := GitHubApi.defaultTreeBatchMaxBytes,
     gitHubPagesOrgName                                    := gitRemoteInfo._1,
     gitHubPagesRepoName                                   := gitRemoteInfo._2,
     gitHubPagesPublishRequestTimeout                      := DefaultGitHubPagesPublishRequestTimeout,
@@ -317,6 +321,11 @@ object GitHubPagesPlugin extends AutoPlugin {
       val textMaxLength  = gitHubPagesAcceptedTextMaxLength.value
       val blobConfig     = Data.BlobConfig(textExtensions, textMaxLength)
 
+      val treeBatchConfig = Data.TreeBatchConfig(
+        gitHubPagesPublishTreeBatchMaxEntries.value,
+        gitHubPagesPublishTreeBatchMaxBytes.value,
+      )
+
       val gitHubApiConfig: GitHubApiConfig = GitHubApiConfig(
         baseUrl = GitHubApiConfig.BaseUrl(gitHubPagesGitHubBaseUrl.value),
         authorizeUrl = GitHubApiConfig.AuthorizeUrl(gitHubPagesGitHubAuthorizeUrl.value),
@@ -378,7 +387,8 @@ object GitHubPagesPlugin extends AutoPlugin {
                                 dirFilter,
                                 GitHubApi.buildIsText(blobConfig),
                                 GitHubApi.essentialHeaders,
-                                forcePush
+                                forcePush,
+                                treeBatchConfig,
                               ).eitherT
                   } yield result).value
                 }

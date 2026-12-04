@@ -24,6 +24,8 @@ lazy val root = (project in file("."))
         expect("gitHubPagesDirsToIgnore", gitHubPagesDirsToIgnore.value, Set("target", "bin", "output")),
         expect("gitHubPagesIgnoreDotDirs", gitHubPagesIgnoreDotDirs.value, true),
         expect("gitHubPagesAcceptedTextMaxLength", gitHubPagesAcceptedTextMaxLength.value, 10240),
+        expect("gitHubPagesPublishTreeBatchMaxEntries", gitHubPagesPublishTreeBatchMaxEntries.value, 500),
+        expect("gitHubPagesPublishTreeBatchMaxBytes", gitHubPagesPublishTreeBatchMaxBytes.value, 1048576),
         expect(
           "gitHubPagesAcceptedTextExtensions",
           gitHubPagesAcceptedTextExtensions.value,

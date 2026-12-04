@@ -1,0 +1,208 @@
+package githubpages.github
+
+import cats.effect.{IO, Ref}
+import cats.syntax.all.*
+import github4s.domain.*
+import io.circe.Json
+import io.circe.parser.decode
+import io.circe.syntax.*
+import loggerf.logger.CanLog
+import org.http4s.*
+import org.http4s.circe.*
+import org.http4s.client.Client
+import org.http4s.dsl.io.*
+
+/** A fake GitHub API server for the Git Database API calls that `GitHubApi.commitAndPush0` makes.
+  * It records every request so a test can check what was sent to GitHub.
+  *
+  * @author Kevin Lee
+  * @since 2026-12-04
+  */
+object FakeGitHubServer {
+
+  final case class RecordedRequest(method: String, path: String, body: String)
+
+  final case class State(requests: Vector[RecordedRequest], blobCount: Int, treeCount: Int, commitCount: Int)
+  object State {
+    val empty: State = State(Vector.empty, 0, 0, 0)
+  }
+
+  /** @param maxTreeEntries GitHub fails with 422 (request timed out) if a "Create a tree" request has more entries
+    *                       than this.
+    * @param maxTreeRequestBytes GitHub fails with 422 (request timed out) if a "Create a tree" request body has more
+    *                            bytes than this.
+    */
+  final case class Config(
+    org: String,
+    repo: String,
+    branch: String,
+    headSha: String,
+    maxTreeEntries: Int,
+    maxTreeRequestBytes: Int,
+  )
+  object Config {
+    def default: Config =
+      Config("test-org", "test-repo", "gh-pages", "head-commit-sha", Int.MaxValue, Int.MaxValue)
+  }
+
+  /* The response GitHub sent in https://github.com/kevin-lee/sbt-github-pages/issues/290 */
+  val treeTooLargeMessage: String =
+    "Sorry, your request timed out.  It's likely that your input was too large to process.  " +
+      "Consider building the tree incrementally, or building the commits you need in a local clone of the repository " +
+      "and then pushing them to GitHub."
+
+  val treeTooLargeResponseBody: Json =
+    Json.obj(
+      "message"           -> treeTooLargeMessage.asJson,
+      "documentation_url" -> "https://docs.github.com/rest/git/trees#create-a-tree".asJson,
+      "status"            -> "422".asJson,
+    )
+
+  val noOpCanLog: CanLog = new CanLog {
+    override def debug(message: => String): Unit                       = ()
+    override def debug(throwable: Throwable)(message: => String): Unit = ()
+    override def info(message: => String): Unit                        = ()
+    override def info(throwable: Throwable)(message: => String): Unit  = ()
+    override def warn(message: => String): Unit                        = ()
+    override def warn(throwable: Throwable)(message: => String): Unit  = ()
+    override def error(message: => String): Unit                       = ()
+    override def error(throwable: Throwable)(message: => String): Unit = ()
+  }
+
+  private val someUrl: String = "https://api.github.com/some-url"
+
+  private def refJson(config: Config, sha: String): Json =
+    Json.obj(
+      "ref"     -> s"refs/heads/${config.branch}".asJson,
+      "node_id" -> "some-node-id".asJson,
+      "url"     -> someUrl.asJson,
+      "object"  -> Json.obj("type" -> "commit".asJson, "sha" -> sha.asJson, "url" -> someUrl.asJson),
+    )
+
+  private def refInfoJson(sha: String): Json = Json.obj("sha" -> sha.asJson, "url" -> someUrl.asJson)
+
+  private val authorJson: Json =
+    Json.obj("date" -> "2026-12-04T00:00:00Z".asJson, "name" -> "test".asJson, "email" -> "test@test.test".asJson)
+
+  private def refCommitJson(sha: String, request: NewCommitRequest): Json =
+    Json.obj(
+      "sha"       -> sha.asJson,
+      "url"       -> someUrl.asJson,
+      "author"    -> authorJson,
+      "committer" -> authorJson,
+      "message"   -> request.message.asJson,
+      "tree"      -> refInfoJson(request.tree),
+      "parents"   -> request.parents.map(refInfoJson).asJson,
+    )
+
+  private def treeResultJson(sha: String): Json =
+    Json.obj("sha" -> sha.asJson, "url" -> someUrl.asJson, "tree" -> Json.arr())
+
+  def treeSha(n: Int): String   = s"tree-sha-$n"
+  def blobSha(n: Int): String   = s"blob-sha-$n"
+  def commitSha(n: Int): String = s"commit-sha-$n"
+
+  private def badRequest(message: String): IO[Response[IO]] = BadRequest(Json.obj("message" -> message.asJson))
+
+  def app(config: Config, state: Ref[IO, State]): HttpApp[IO] = {
+    import github4s.Decoders.*
+
+    val repoPath = Root / "repos" / config.org / config.repo / "git"
+
+    HttpApp[IO] { request =>
+      for {
+        body     <- request.bodyText.compile.string
+        _        <-
+          state.update(s =>
+            s.copy(requests = s.requests :+ RecordedRequest(request.method.name, request.uri.path.renderString, body))
+          )
+        response <- (request.method, request.uri.path) match {
+                      case (GET, path) if path === repoPath / "refs" / "heads" / config.branch =>
+                        Ok(refJson(config, config.headSha))
+
+                      case (POST, path) if path === repoPath / "blobs" =>
+                        state
+                          .modify { s =>
+                            val n = s.blobCount + 1
+                            (s.copy(blobCount = n), n)
+                          }
+                          .flatMap(n => Created(refInfoJson(blobSha(n))))
+
+                      case (POST, path) if path === repoPath / "trees" =>
+                        decode[NewTreeRequest](body).fold(
+                          err => badRequest(s"Invalid tree request: ${err.getMessage}"),
+                          treeRequest =>
+                            if (
+                              treeRequest.tree.lengthCompare(config.maxTreeEntries) > 0 ||
+                              body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > config.maxTreeRequestBytes
+                            )
+                              UnprocessableContent(treeTooLargeResponseBody)
+                            else
+                              state
+                                .modify { s =>
+                                  val n = s.treeCount + 1
+                                  (s.copy(treeCount = n), n)
+                                }
+                                .flatMap(n => Created(treeResultJson(treeSha(n))))
+                        )
+
+                      case (POST, path) if path === repoPath / "commits" =>
+                        decode[NewCommitRequest](body).fold(
+                          err => badRequest(s"Invalid commit request: ${err.getMessage}"),
+                          commitRequest =>
+                            state
+                              .modify { s =>
+                                val n = s.commitCount + 1
+                                (s.copy(commitCount = n), n)
+                              }
+                              .flatMap(n => Created(refCommitJson(commitSha(n), commitRequest)))
+                        )
+
+                      case (PATCH, path) if path === repoPath / "refs" / "heads" / config.branch =>
+                        decode[UpdateReferenceRequest](body).fold(
+                          err => badRequest(s"Invalid update reference request: ${err.getMessage}"),
+                          updateRequest => Ok(refJson(config, updateRequest.sha)),
+                        )
+
+                      case (method, path) =>
+                        NotFound(
+                          Json.obj("message" -> s"Not Found: ${method.name} ${path.renderString}".asJson)
+                        )
+                    }
+      } yield response
+    }
+  }
+
+  def client(config: Config, state: Ref[IO, State]): Client[IO] = Client.fromHttpApp(app(config, state))
+
+  def treeRequests(state: State): Either[String, List[NewTreeRequest]] = {
+    import github4s.Decoders.*
+    state
+      .requests
+      .filter(r => r.method === "POST" && r.path.endsWith("/git/trees"))
+      .toList
+      .traverse(r => decode[NewTreeRequest](r.body).leftMap(_.getMessage))
+  }
+
+  def commitRequests(state: State): Either[String, List[NewCommitRequest]] = {
+    import github4s.Decoders.*
+    state
+      .requests
+      .filter(r => r.method === "POST" && r.path.endsWith("/git/commits"))
+      .toList
+      .traverse(r => decode[NewCommitRequest](r.body).leftMap(_.getMessage))
+  }
+
+  def updateReferenceRequests(state: State): Either[String, List[UpdateReferenceRequest]] = {
+    import github4s.Decoders.*
+    state
+      .requests
+      .filter(r => r.method === "PATCH" && r.path.contains("/git/refs/"))
+      .toList
+      .traverse(r => decode[UpdateReferenceRequest](r.body).leftMap(_.getMessage))
+  }
+
+  def blobRequestCount(state: State): Int =
+    state.requests.count(r => r.method === "POST" && r.path.endsWith("/git/blobs"))
+
+}
