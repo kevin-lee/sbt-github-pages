@@ -59,6 +59,12 @@ object GitHubApi {
 
   val defaultMaxRateLimitWait: Data.MaxRateLimitWait = Data.MaxRateLimitWait(1.hour)
 
+  /* The upload progress is logged after each time this many blobs are uploaded. */
+  private val blobProgressStep: Int = 10
+
+  private def countOf(count: Int, singular: String, plural: String): String =
+    s"${count.toString} ${if (count === 1) singular else plural}"
+
   /* github4s sends the request body with this printer. */
   private val requestBodyPrinter: Printer = Printer.noSpaces.copy(dropNullValues = true)
 
@@ -436,6 +442,24 @@ object GitHubApi {
             .rightT[GitHubError]
       }
 
+  /* A file after the check whether GitHub needs its content as a blob */
+  sealed private trait CheckedFile
+  private object CheckedFile {
+
+    /** The tree entry is complete, because the branch has the content already or the content is in the entry. */
+    final case class NoUpload(treeData: TreeData) extends CheckedFile
+
+    /** It has no content, so the content of all the files to upload is not in the memory at the same time. */
+    final case class ToUpload(file: File, filePath: String) extends CheckedFile
+
+    def noUpload(treeData: TreeData): CheckedFile = NoUpload(treeData)
+
+    def toUpload(file: File, filePath: String): CheckedFile = ToUpload(file, filePath)
+  }
+
+  /** Creates the tree entries of the files in the same order.
+    * It checks all the files before the first upload, so the log can show how many uploads there are.
+    */
   private def createTreeDataList[F[_]: Fx: Monad: Temporal: Log](
     github: GithubAPIs[F],
     gitHubRepo: Data.GitHubRepo,
@@ -447,16 +471,34 @@ object GitHubApi {
     maxRateLimitWait: Data.MaxRateLimitWait,
   ): EitherT[F, GitHubError, List[TreeData]] = {
 
-    def treeDataWithBase64Encoding(
-      github: GithubAPIs[F],
-      gitHubRepo: Data.GitHubRepo,
-      filePath: String,
-      bytes: Array[Byte],
-      headers: Map[String, String],
-    ): EitherT[F, GitHubError, TreeData] =
+    def readBytes(file: File): EitherT[F, GitHubError, Array[Byte]] =
+      EitherT(FileF.readBytesFromFile(file, FileF.BufferSize(2048)))
+        .leftMap(GitHubError.fileHandling(s"reading bytes from [file: $file] with BufferSize(2048)"))
+
+    def checkFile(file: File): EitherT[F, GitHubError, CheckedFile] =
       for {
+        filePath <- EitherT(FileF.relativePathOf(baseDir.baseDir, file))
+                      .leftMap(
+                        GitHubError.fileHandling(
+                          s"getting relative path to process {file: $file} with {baseDir: ${baseDir.baseDir}}"
+                        )
+                      )
+        bytes    <- readBytes(file)
+      } yield {
+        val blobSha = gitBlobSha(bytes)
+        if (blobShasOnBranch.contains(blobSha))
+          CheckedFile.noUpload(TreeDataSha(filePath, blobMode, blobType, blobSha.blobSha))
+        else if (isText(file, bytes))
+          CheckedFile.noUpload(TreeDataBlob(filePath, blobMode, blobType, new String(bytes, StandardCharsets.UTF_8)))
+        else
+          CheckedFile.toUpload(file, filePath)
+      }
+
+    def upload(file: File, filePath: String): EitherT[F, GitHubError, TreeData] =
+      for {
+        bytes               <- readBytes(file)
         githubWithRateLimit <- githubWithAbuseRateLimit(github).rightT
-        response            <- sendRequest(s"uploading $filePath", maxRateLimitWait)(
+        refInfo             <- sendRequest(s"uploading $filePath", maxRateLimitWait)(
                                  githubWithRateLimit
                                    .gitData
                                    .createBlob(
@@ -467,53 +509,47 @@ object GitHubApi {
                                      headers,
                                    )
                                )
-                                 .map(refInfo => TreeDataSha(filePath, blobMode, blobType, refInfo.sha): TreeData)
-      } yield response
+      } yield TreeDataSha(filePath, blobMode, blobType, refInfo.sha)
 
-    def createTreeData(
-      github: GithubAPIs[F],
-      gitHubRepo: Data.GitHubRepo,
+    def uploadWithLog(
       file: File,
       filePath: String,
-      bytes: Array[Byte],
-      isText: Data.IsText,
-      headers: Map[String, String],
+      blobNumber: Int,
+      blobCount: Int,
     ): EitherT[F, GitHubError, TreeData] = {
-      val blobSha = gitBlobSha(bytes)
-      if (blobShasOnBranch.contains(blobSha))
-        pureOf(TreeDataSha(filePath, blobMode, blobType, blobSha.blobSha): TreeData).rightT[GitHubError]
-      else if (isText(file, bytes))
-        pureOf(TreeDataBlob(filePath, blobMode, blobType, new String(bytes, StandardCharsets.UTF_8)): TreeData)
-          .rightT[GitHubError]
-      else
-        treeDataWithBase64Encoding(github, gitHubRepo, filePath, bytes, headers)
+      val progress = s"${blobNumber.toString}/${blobCount.toString}"
+      upload(file, filePath).log(
+        err => error(s"Uploading $filePath failed at blob $progress. ${GitHubError.render(err)}"),
+        _ =>
+          if (blobNumber % blobProgressStep === 0 || blobNumber === blobCount)
+            info(s"Uploaded $progress blobs ($filePath)")
+          else
+            ignore,
+      )
     }
 
-    def processFile(
-      github: GithubAPIs[F],
-      gitHubRepo: Data.GitHubRepo,
-      baseDir: Data.BaseDir,
-      file: File,
-      isText: Data.IsText,
-      headers: Map[String, String],
-    ): EitherT[F, GitHubError, TreeData] =
-      for {
-        filePath <- EitherT(FileF.relativePathOf(baseDir.baseDir, file))
-                      .leftMap(
-                        GitHubError.fileHandling(
-                          s"getting relative path to process {file: $file} with {baseDir: ${baseDir.baseDir}}"
-                        )
-                      )
-        bytes    <- EitherT(FileF.readBytesFromFile(file, FileF.BufferSize(2048)))
-                      .leftMap(
-                        GitHubError.fileHandling(
-                          s"reading bytes from [file: $file] with BufferSize(2048)"
-                        )
-                      )
-        treeData <- createTreeData(github, gitHubRepo, file, filePath, bytes, isText, headers)
-      } yield treeData
+    def uploadStartMessage(blobCount: Int): String =
+      if (blobCount === 0) "No files to upload as blobs"
+      else s"Uploading ${countOf(blobCount, "file as a blob", "files as blobs")}"
 
-    files.traverse(file => processFile(github, gitHubRepo, baseDir, file, isText, headers))
+    for {
+      checkedFiles <- files.traverse(checkFile)
+      /* The number of a file to upload is its position in the uploads and starts from 1. */
+      (blobCount, numberedFiles) = checkedFiles.mapAccumulate(0) { (count, checkedFile) =>
+                                     val newCount = checkedFile match {
+                                       case CheckedFile.ToUpload(_, _) => count + 1
+                                       case CheckedFile.NoUpload(_) => count
+                                     }
+                                     (newCount, (checkedFile, newCount))
+                                   }
+      _ <- pureOf(uploadStartMessage(blobCount)).log(info).rightT[GitHubError]
+      treeData <- numberedFiles.traverse {
+                    case (CheckedFile.NoUpload(treeData), _) =>
+                      pureOf(treeData).rightT[GitHubError]
+                    case (CheckedFile.ToUpload(file, filePath), blobNumber) =>
+                      uploadWithLog(file, filePath, blobNumber, blobCount)
+                  }
+    } yield treeData
   }
 
   private def createTree[F[_]: Fx: Temporal: Monad: Log](
@@ -554,39 +590,50 @@ object GitHubApi {
     headers: Map[String, String],
     maxRateLimitWait: Data.MaxRateLimitWait,
   ): EitherT[F, GitHubError, TreeResult] = {
-    val batches     = batchTreeData(treeData, treeBatchConfig)
-    val batchNumber = batches.length
-    batches
-      .zipWithIndex
-      .foldLeftM(none[TreeResult]) {
-        case (previousTree, (batch, index)) =>
-          createTree(
-            github,
-            gitHubRepo,
-            previousTree.map(_.sha).orElse(baseTreeSha),
-            batch.toList,
-            headers,
-            maxRateLimitWait
-          )
-            .log(
-              _ =>
-                error(
-                  s"Creating the tree failed at batch ${index + 1}/$batchNumber (${batch.length} entries). " +
-                    "If GitHub says the request timed out, try smaller values for " +
-                    "gitHubPagesPublishTreeBatchMaxEntries and gitHubPagesPublishTreeBatchMaxBytes."
-                ),
-              tree =>
-                debug(
-                  s"Created the tree for batch ${index + 1}/$batchNumber (${batch.length} entries) - tree sha: ${tree.sha}"
-                ),
-            )
-            .map(_.some)
-      }
-      .flatMap(
-        _.fold(createTree(github, gitHubRepo, baseTreeSha, List.empty[TreeData], headers, maxRateLimitWait))(tree =>
-          pureOf(tree).rightT[GitHubError]
-        )
+    val batches      = batchTreeData(treeData, treeBatchConfig)
+    val batchNumber  = batches.length
+    val startMessage =
+      s"Creating the tree with ${countOf(treeData.length, "entry", "entries")} " +
+        s"in ${countOf(batchNumber, "batch", "batches")} " +
+        s"(max entries: ${treeBatchConfig.maxEntries.toString}, max bytes: ${treeBatchConfig.maxBytes.toString})"
+
+    def createTreeOfBatch(
+      previousTree: Option[TreeResult],
+      batch: NonEmptyList[TreeData],
+      index: Int,
+    ): EitherT[F, GitHubError, TreeResult] = {
+      val progress = s"${(index + 1).toString}/${batchNumber.toString}"
+      val entries  = countOf(batch.length, "entry", "entries")
+      createTree(
+        github,
+        gitHubRepo,
+        previousTree.map(_.sha).orElse(baseTreeSha),
+        batch.toList,
+        headers,
+        maxRateLimitWait,
       )
+        .log(
+          _ =>
+            error(
+              s"Creating the tree failed at batch $progress ($entries). " +
+                "If GitHub says the request timed out, try smaller values for " +
+                "gitHubPagesPublishTreeBatchMaxEntries and gitHubPagesPublishTreeBatchMaxBytes."
+            ),
+          _ => info(s"Created the tree for batch $progress ($entries)"),
+        )
+        .log(_ => ignore, tree => debug(s"Batch $progress - tree sha: ${tree.sha}"))
+    }
+
+    for {
+      _        <- pureOf(startMessage).log(info).rightT[GitHubError]
+      lastTree <- batches.zipWithIndex.foldLeftM(none[TreeResult]) {
+                    case (previousTree, (batch, index)) =>
+                      createTreeOfBatch(previousTree, batch, index).map(_.some)
+                  }
+      tree     <- lastTree.fold(
+                    createTree(github, gitHubRepo, baseTreeSha, List.empty[TreeData], headers, maxRateLimitWait)
+                  )(tree => pureOf(tree).rightT[GitHubError])
+    } yield tree
   }
 
   private def createCommit[F[_]: Fx: Monad: Temporal: Log](

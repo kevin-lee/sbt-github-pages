@@ -8,12 +8,14 @@ import cats.syntax.all.*
 import effectie.instances.ce3.fx.ioFx
 import github4s.{GHError, GithubConfig}
 import github4s.domain.{Ref as GitRef, *}
-import githubpages.github.FakeGitHubServer.State
+import githubpages.github.FakeGitHubServer.{LogEntry, State}
 import hedgehog.*
 import hedgehog.runner.*
 import io.circe.Json
+import loggerf.Level
 import loggerf.logger.CanLog
-import org.http4s.Status
+import org.http4s.circe.*
+import org.http4s.{Response, Status}
 import org.http4s.ember.core.EmberException
 // `import hedgehog.*` brings `hedgehog.sbt` into scope, which shadows the root `sbt` package.
 import _root_.sbt.io.IO as SbtIo
@@ -23,7 +25,7 @@ import java.net.{ConnectException, UnknownHostException}
 import java.nio.channels.ClosedChannelException
 import java.time.Instant
 import java.util.concurrent.TimeoutException
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import javax.net.ssl.SSLException
 import scala.concurrent.duration.*
 import scala.util.{Failure, Try}
@@ -177,6 +179,24 @@ object GitHubApiSpec extends Properties {
     example("doesBranchExist returns the error when it cannot check the branch", testDoesBranchExistErrors),
     example("doesBranchExist logs why and when it tries again", testRetryLog),
     /* } #298: Retry after a connection failure, a client timeout or a rate limit response */
+    /* #296: Log the progress { */
+    example(
+      "commitAndPush0 uses the SHA of its own upload for each file and keeps the file order",
+      testBlobShaOfEachFile
+    ),
+    example("commitAndPush0 logs the start of the blob uploads and every 10th and the last blob", testLogBlobProgress),
+    example("commitAndPush0 logs the last blob only once when it is a 10th blob", testLogBlobProgressLastIsTenth),
+    example("commitAndPush0 logs a single file to upload", testLogSingleFile),
+    example("commitAndPush0 counts only the files that need an upload", testLogBlobProgressOnlyUploads),
+    example("commitAndPush0 logs that there is no file to upload as a blob", testLogNoBlob),
+    example("commitAndPush0 logs the path of the file with the error when an upload fails", testLogBlobFailure),
+    example("commitAndPush0 uploads no file when it cannot read one of the files", testUnreadableFile),
+    example("commitAndPush0 logs the tree batches at info level and each tree sha at debug level", testLogTreeBatches),
+    example(
+      "commitAndPush0 logs the finished batches and the failed batch when a batch fails",
+      testLogTreeBatchFailure
+    ),
+    /* } #296: Log the progress */
   )
 
   implicit val canLog: CanLog = FakeGitHubServer.noOpCanLog
@@ -205,8 +225,10 @@ object GitHubApiSpec extends Properties {
     forcePush: Boolean,
     treeBatchConfig: Data.TreeBatchConfig = GitHubApi.defaultTreeBatchConfig,
     maxRateLimitWait: Data.MaxRateLimitWait = GitHubApi.defaultMaxRateLimitWait,
+    log: CanLog = FakeGitHubServer.noOpCanLog,
   ): (Either[GitHubError, Option[GitRef]], State) = {
-    val program = for {
+    implicit val canLog: CanLog = log
+    val program                 = for {
       state      <- Ref.of[IO, State](State.empty)
       result     <- GitHubApi.commitAndPush0[IO](
                       FakeGitHubServer.client(config, state),
@@ -1319,8 +1341,8 @@ object GitHubApiSpec extends Properties {
   }
 
   def testRetryLog: Result = {
-    val warnings = new AtomicReference(Vector.empty[String])
-    val config   = FakeGitHubServer
+    val entries = new AtomicReference(Vector.empty[LogEntry])
+    val config  = FakeGitHubServer
       .Config
       .default
       .copy(failures =
@@ -1337,8 +1359,8 @@ object GitHubApiSpec extends Properties {
           serverError("GET", "/branches/", 3),
         )
       )
-    val _        = runDoesBranchExist(config, config.branch, FakeGitHubServer.warningsTo(warnings))
-    warnings.get() ==== Vector(
+    val _       = runDoesBranchExist(config, config.branch, FakeGitHubServer.logTo(entries))
+    FakeGitHubServer.messagesOf(Level.warn, entries) ==== Vector(
       "GitHubError: The connection to GitHub failed when checking the 'gh-pages' branch - " +
         "java.io.IOException: Connection reset by peer. " +
         "Trying again in 2 seconds (at 1970-01-01T00:00:02Z, retry 1/3)",
@@ -1352,5 +1374,242 @@ object GitHubApiSpec extends Properties {
   }
 
   /* } #298: Retry after a connection failure, a client timeout or a rate limit response */
+
+  /* #296: Log the progress { */
+
+  private def binaryFiles(count: Int): List[(String, Array[Byte])] =
+    (1 to count).toList.map(n => f"images/image-$n%03d.png" -> Array[Byte](0, n.toByte))
+
+  private def runWithLog(
+    config: FakeGitHubServer.Config,
+    baseDir: File,
+    treeBatchConfig: Data.TreeBatchConfig,
+  ): (Either[GitHubError, Option[GitRef]], State, AtomicReference[Vector[LogEntry]]) = {
+    val entries         = new AtomicReference(Vector.empty[LogEntry])
+    val (result, state) = runCommitAndPush(
+      config,
+      baseDir,
+      forcePush = false,
+      treeBatchConfig,
+      GitHubApi.defaultMaxRateLimitWait,
+      FakeGitHubServer.logTo(entries),
+    )
+    (result, state, entries)
+  }
+
+  /* The paths of the uploaded files in the order of the uploads. Each file must have its own content. */
+  private def uploadedPaths(files: List[(String, Array[Byte])], state: State): Either[String, List[String]] = {
+    val pathByContent = files.map { case (path, content) => content.toVector -> path }.toMap
+    FakeGitHubServer
+      .blobContents(state)
+      .flatMap(_.traverse(content => pathByContent.get(content).toRight(s"Unknown content: ${content.toString}")))
+  }
+
+  private def withUploadedPaths(files: List[(String, Array[Byte])], state: State)(
+    f: List[String] => Result
+  ): Result =
+    uploadedPaths(files, state).fold(err => Result.failure.log(err), f)
+
+  private def isAboutBlobs(message: String): Boolean = message.contains("blob")
+
+  private def blobInfo(entries: AtomicReference[Vector[LogEntry]]): Vector[String] =
+    FakeGitHubServer.messagesOf(Level.info, entries).filter(isAboutBlobs)
+
+  /* This behavior is older than #296. */
+  def testBlobShaOfEachFile: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      val files           = List(
+        "a.png"  -> Array[Byte](0, 1),
+        "b.html" -> smallTextContent,
+        "c.png"  -> Array[Byte](0, 2),
+        "d.html" -> smallTextContent,
+        "e.png"  -> Array[Byte](0, 3),
+      )
+      writeFiles(baseDir, files)
+      val (result, state) = runCommitAndPush(FakeGitHubServer.Config.default, baseDir, forcePush = false)
+      val treeRequests    = FakeGitHubServer.treeRequests(state)
+      withUploadedPaths(files, state) { paths =>
+        Result.all(
+          List(
+            publishedSha(result) ==== published,
+            paths.sorted ==== List("a.png", "c.png", "e.png"),
+            treeRequests.map(shaEntries) ====
+              Right(
+                paths.zipWithIndex.map { case (path, index) => path -> FakeGitHubServer.blobSha(index + 1) }.sorted
+              ),
+            treeRequests.map(treeEntryPaths) ==== Right(baseDir.listFiles().toList.map(_.getName)),
+          )
+        )
+      }
+    }
+
+  private def testBlobProgress(count: Int, logged: List[Int]): Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      val files                    = binaryFiles(count)
+      writeFiles(baseDir, files)
+      val (result, state, entries) =
+        runWithLog(FakeGitHubServer.Config.default, baseDir, GitHubApi.defaultTreeBatchConfig)
+      withUploadedPaths(files, state) { paths =>
+        Result.all(
+          List(
+            publishedSha(result) ==== published,
+            paths.length ==== count,
+            blobInfo(entries) ==== (
+              s"Uploading $count files as blobs" +:
+                paths
+                  .toVector
+                  .zipWithIndex
+                  .collect {
+                    case (path, index) if logged.contains(index + 1) =>
+                      s"Uploaded ${index + 1}/$count blobs ($path)"
+                  }
+            ),
+          )
+        )
+      }
+    }
+
+  def testLogBlobProgress: Result = testBlobProgress(23, List(10, 20, 23))
+
+  def testLogBlobProgressLastIsTenth: Result = testBlobProgress(20, List(10, 20))
+
+  def testLogSingleFile: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(baseDir, List("images/logo.png" -> binaryContent))
+      val (_, _, entries) = runWithLog(FakeGitHubServer.Config.default, baseDir, Data.TreeBatchConfig(50, 1000))
+      FakeGitHubServer.messagesOf(Level.info, entries) ==== Vector(
+        "Uploading 1 file as a blob",
+        "Uploaded 1/1 blobs (images/logo.png)",
+        "Creating the tree with 1 entry in 1 batch (max entries: 50, max bytes: 1000)",
+        "Created the tree for batch 1/1 (1 entry)",
+      )
+    }
+
+  def testLogBlobProgressOnlyUploads: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(
+        baseDir,
+        List("index.html" -> smallTextContent, "old.png" -> binaryContent, "new.png" -> Array[Byte](5)),
+      )
+      val config          =
+        FakeGitHubServer.Config.default.copy(branchEntries = List(branchFile("old.png", binaryContent)))
+      val (_, _, entries) = runWithLog(config, baseDir, GitHubApi.defaultTreeBatchConfig)
+      blobInfo(entries) ==== Vector("Uploading 1 file as a blob", "Uploaded 1/1 blobs (new.png)")
+    }
+
+  def testLogNoBlob: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(baseDir, pageFiles(2))
+      val (_, _, entries) = runWithLog(FakeGitHubServer.Config.default, baseDir, GitHubApi.defaultTreeBatchConfig)
+      blobInfo(entries) ==== Vector("No files to upload as blobs")
+    }
+
+  def testLogBlobFailure: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      val files                    = binaryFiles(15)
+      writeFiles(baseDir, files)
+      /* GitHub accepts 11 blobs and then always fails. */
+      val requestCount             = new AtomicInteger(0)
+      val response                 = IO(requestCount.incrementAndGet()).map { n =>
+        if (n <= 11)
+          Response[IO](Status.Created).withEntity(FakeGitHubServer.refInfoJson(FakeGitHubServer.blobSha(n)))
+        else
+          Response[IO](Status.BadGateway).withEntity(serverErrorBody)
+      }
+      val config                   = FakeGitHubServer
+        .Config
+        .default
+        .copy(failures = List(FakeGitHubServer.Failure("POST", "/git/blobs", Int.MaxValue, response)))
+      val (result, state, entries) = runWithLog(config, baseDir, GitHubApi.defaultTreeBatchConfig)
+      withUploadedPaths(files, state) { paths =>
+        Result.all(
+          List(
+            Result.assert(result.isLeft).log("The publish must fail"),
+            (paths.length ==== 15).log("11 uploads, and the 12th is sent 4 times (3 retries)"),
+            blobInfo(entries) ==== (
+              "Uploading 15 files as blobs" +:
+                paths.slice(9, 10).toVector.map(path => s"Uploaded 10/15 blobs ($path)")
+            ),
+            FakeGitHubServer.messagesOf(Level.error, entries) ====
+              paths
+                .slice(11, 12)
+                .toVector
+                .map(path =>
+                  s"Uploading $path failed at blob 12/15. GitHubError: Access GitHub API has failed - " +
+                    "UnhandledResponseError(Unhandled status code 502, {\"message\":\"Server Error\"})"
+                ),
+          )
+        )
+      }
+    }
+
+  def testUnreadableFile: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      /* The files in the base dir come before the files in its sub-dirs. */
+      writeFiles(baseDir, List("a.png" -> binaryContent, "images/unreadable.png" -> Array[Byte](5)))
+      val isChanged       = new File(baseDir, "images/unreadable.png").setReadable(false)
+      val (result, state) = runCommitAndPush(FakeGitHubServer.Config.default, baseDir, forcePush = false)
+      Result.all(
+        List(
+          Result.assert(isChanged).log("The test could not make the file unreadable"),
+          result.matchPattern { case Left(GitHubError.FileHandling(_, _)) => },
+          FakeGitHubServer.blobRequestCount(state) ==== 0,
+        )
+      )
+    }
+
+  def testLogTreeBatches: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(baseDir, pageFiles(5))
+      val (result, _, entries) =
+        runWithLog(FakeGitHubServer.Config.default, baseDir, Data.TreeBatchConfig(2, 1048576))
+      Result.all(
+        List(
+          publishedSha(result) ==== published,
+          FakeGitHubServer.messagesOf(Level.info, entries).filterNot(isAboutBlobs) ==== Vector(
+            "Creating the tree with 5 entries in 3 batches (max entries: 2, max bytes: 1048576)",
+            "Created the tree for batch 1/3 (2 entries)",
+            "Created the tree for batch 2/3 (2 entries)",
+            "Created the tree for batch 3/3 (1 entry)",
+          ),
+          FakeGitHubServer.messagesOf(Level.debug, entries).filter(_.contains("tree sha")) ==== Vector(
+            "Batch 1/3 - tree sha: tree-sha-1",
+            "Batch 2/3 - tree sha: tree-sha-2",
+            "Batch 3/3 - tree sha: tree-sha-3",
+          ),
+        )
+      )
+    }
+
+  def testLogTreeBatchFailure: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      /* One page is large, so GitHub rejects the batch that has it. It is in a sub-dir, so it is in the last batch. */
+      writeFiles(
+        baseDir,
+        List(
+          "a.html"         -> smallTextContent,
+          "b.html"         -> smallTextContent,
+          "sub/large.html" -> Array.fill[Byte](5000)('a'.toByte),
+        ),
+      )
+      val config               = FakeGitHubServer.Config.default.copy(maxTreeRequestBytes = 1000)
+      val (result, _, entries) = runWithLog(config, baseDir, Data.TreeBatchConfig(2, 1048576))
+      Result.all(
+        List(
+          Result.assert(result.isLeft).log("The publish must fail"),
+          FakeGitHubServer.messagesOf(Level.info, entries).filterNot(isAboutBlobs) ==== Vector(
+            "Creating the tree with 3 entries in 2 batches (max entries: 2, max bytes: 1048576)",
+            "Created the tree for batch 1/2 (2 entries)",
+          ),
+          FakeGitHubServer.messagesOf(Level.error, entries) ==== Vector(
+            "Creating the tree failed at batch 2/2 (1 entry). " +
+              "If GitHub says the request timed out, try smaller values for " +
+              "gitHubPagesPublishTreeBatchMaxEntries and gitHubPagesPublishTreeBatchMaxBytes."
+          ),
+        )
+      )
+    }
+
+  /* } #296: Log the progress */
 
 }
