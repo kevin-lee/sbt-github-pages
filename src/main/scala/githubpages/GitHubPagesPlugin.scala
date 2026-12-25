@@ -1,5 +1,6 @@
 package githubpages
 
+import cats.Monad
 import cats.data.{EitherT, NonEmptyVector}
 import cats.effect.{Concurrent, IO, Temporal}
 import cats.syntax.all.*
@@ -121,6 +122,31 @@ object GitHubPagesPlugin extends AutoPlugin {
       (dir: File) => !(dirsToIgnore.contains(dir.getName.toLowerCase) || dir.getName.startsWith("."))
     else
       (dir: File) => !dirsToIgnore.contains(dir.getName.toLowerCase)
+
+  private def noJekyllFile(siteDir: Data.SiteDir): File = siteDir.siteDir / ".nojekyll"
+
+  /** Fails if the site folder has nothing to publish, so that publishing cannot replace the whole site with nothing.
+    * The `.nojekyll` in the site folder does not count, because an earlier publish can have created it.
+    */
+  private[githubpages] def checkSiteDir[F[_]: Fx: Monad](
+    siteDir: Data.SiteDir,
+    dirFilter: File => Boolean,
+  ): F[Either[GitHubError, Unit]] =
+    (for {
+      isDirectory <- effectOf(siteDir.siteDir.isDirectory).rightT[GitHubError]
+      _           <- if (isDirectory) pureOf(()).rightT[GitHubError]
+                     else pureOf(GitHubError.siteDirNotFound(siteDir)).leftT[Unit]
+      dirs        <- FileF
+                       .getAllDirsRecursively[F](siteDir.siteDir, dirFilter)
+                       .eitherT
+                       .leftMap(GitHubError.fileHandling("getting the folders to publish")(_))
+      files       <- FileF
+                       .getAllFiles[F](dirs)
+                       .eitherT
+                       .leftMap(GitHubError.fileHandling("getting the files to publish")(_))
+      _           <- if (files.exists(_.getPath =!= noJekyllFile(siteDir).getPath)) pureOf(()).rightT[GitHubError]
+                     else pureOf(GitHubError.noFilesToPublish(siteDir)).leftT[Unit]
+    } yield ()).value
 
   override lazy val globalSettings: Seq[Def.Setting[?]] = Seq(
     gitHubPagesBranch               := "gh-pages",
@@ -267,7 +293,9 @@ object GitHubPagesPlugin extends AutoPlugin {
                               else
                                 IO(GitHubError.pagePublishBranchNotExist(gitHubRepo.gitHubRepo, gitHubPagesPublishBranch))
                                   .leftT[Unit]
-                    _      <- (if (noJekyll) IO(SbtIo.touch(siteDir.siteDir / ".nojekyll")) else IO.unit).rightT
+                    /* This must run before .nojekyll is created, because creating it also creates the site folder. */
+                    _      <- checkSiteDir[IO](siteDir, dirFilter).eitherT
+                    _      <- (if (noJekyll) IO(SbtIo.touch(noJekyllFile(siteDir))) else IO.unit).rightT
                     result <- pushToGhPages[IO](
                                 client,
                                 gitHubApiConfig,

@@ -26,6 +26,8 @@ object GitHubErrorSpec extends Properties {
     example("GitHubError.render(FileHandling) reports the context and the FileError", testRenderFileHandling),
     example("GitHubError.render(BranchNotFound) names the branch and the repo", testRenderBranchNotFound),
     example("GitHubError.render(PagePublishBranchNotExist) names the branch and the repo", testRenderPageBranch),
+    example("GitHubError.render(SiteDirNotFound) names the folder and the setting", testRenderSiteDirNotFound),
+    example("GitHubError.render(NoFilesToPublish) names the folder and the settings", testRenderNoFilesToPublish),
     example(
       "GitHubError.render(ConnectionFailure) reports the request and the exception without the stack trace",
       testRenderConnectionFailure,
@@ -75,6 +77,32 @@ object GitHubErrorSpec extends Properties {
     GitHubError.render(
       GitHubError.requestFailure(GHError.UnprocessableEntityError("Sorry, your request timed out.", Nil))
     ) ==== "GitHubError: Access GitHub API has failed - 422: Sorry, your request timed out."
+
+  private def missingTexts(rendered: String, texts: List[String]): Result =
+    (texts.filterNot(text => rendered.contains(text)) ==== List.empty[String]).log(s"rendered=$rendered")
+
+  def testRenderSiteDirNotFound: Result = {
+    val siteDir = new File("some-site")
+    missingTexts(
+      GitHubError.render(GitHubError.siteDirNotFound(Data.SiteDir(siteDir))),
+      List(siteDir.getAbsolutePath, "does not exist", "gitHubPagesSiteDir"),
+    )
+  }
+
+  def testRenderNoFilesToPublish: Result = {
+    val siteDir = new File("some-site")
+    missingTexts(
+      GitHubError.render(GitHubError.noFilesToPublish(Data.SiteDir(siteDir))),
+      List(
+        siteDir.getAbsolutePath,
+        "has no files to publish",
+        ".nojekyll",
+        "gitHubPagesSiteDir",
+        "gitHubPagesDirsToIgnore",
+        "gitHubPagesIgnoreDotDirs",
+      ),
+    )
+  }
 
   def testRenderFileHandling: Result = {
     val rendered =
