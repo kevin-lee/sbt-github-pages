@@ -120,7 +120,7 @@ trait GitHubPagesKeys extends GitHubPagesKeysCompat {
 
   lazy val gitHubPagesPublishRequestTimeout: SettingKey[FiniteDuration] =
     settingKey[FiniteDuration](
-      "The reqeust timeout when publishing to GitHub Pages. " +
+      "The request timeout when publishing to GitHub Pages. " +
         raw"""If not set, the default value is ${DefaultGitHubPagesPublishRequestTimeout.toString.replace(" ", ".")}"""
     )
 
