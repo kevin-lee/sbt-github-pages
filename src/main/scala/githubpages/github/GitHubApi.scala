@@ -24,7 +24,8 @@ import org.http4s.client.Client
 import org.http4s.ember.core.EmberException
 
 import java.io.{File, IOException}
-import java.nio.charset.StandardCharsets
+import java.nio.ByteBuffer
+import java.nio.charset.{CharacterCodingException, StandardCharsets}
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.concurrent.TimeoutException
@@ -118,6 +119,14 @@ object GitHubApi {
     sha1.update(header)
     Data.BlobSha(sha1.digest(bytes).map(byte => f"$byte%02x").mkString)
   }
+
+  /** The text of the bytes, or `None` if the bytes are not valid UTF-8.
+    * `new String(bytes, UTF_8)` would replace the invalid bytes with `U+FFFD`, so the content would change.
+    */
+  private[github] def decodeUtf8(bytes: Array[Byte]): Option[String] =
+    Either
+      .catchOnly[CharacterCodingException](StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString)
+      .toOption
 
   /* `rateLimitDelay` is the wait when GitHub limits the requests but does not say how long to wait. */
   final private case class Retry(number: Int, delay: FiniteDuration, rateLimitDelay: FiniteDuration)
@@ -488,10 +497,12 @@ object GitHubApi {
         val blobSha = gitBlobSha(bytes)
         if (blobShasOnBranch.contains(blobSha))
           CheckedFile.noUpload(TreeDataSha(filePath, blobMode, blobType, blobSha.blobSha))
-        else if (isText(file, bytes))
-          CheckedFile.noUpload(TreeDataBlob(filePath, blobMode, blobType, new String(bytes, StandardCharsets.UTF_8)))
-        else
-          CheckedFile.toUpload(file, filePath)
+        else {
+          val maybeText = if (isText(file, bytes)) decodeUtf8(bytes) else none[String]
+          maybeText.fold(CheckedFile.toUpload(file, filePath))(text =>
+            CheckedFile.noUpload(TreeDataBlob(filePath, blobMode, blobType, text))
+          )
+        }
       }
 
     def upload(file: File, filePath: String): EitherT[F, GitHubError, TreeData] =

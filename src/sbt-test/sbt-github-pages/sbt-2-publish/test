@@ -80,7 +80,16 @@ $ copy-file site/page-1.html site-no-jekyll/index.html
 > checkNoJekyllNotPublished
 $ absent site-no-jekyll/.nojekyll
 
+# Publish small text files that are not UTF-8 (ISO-8859-1 and UTF-16) and a UTF-8 file without a change of their bytes
+> session clear
+> 'set gitHubPagesSiteDir := baseDirectory.value / "site-encodings"'
+> resetFakeGitHub
+> publishToGitHubPages
+> checkBytesPublished
+
 # Fail when the site folder is empty
+> session clear
+> set gitHubPagesNoJekyll := false
 $ mkdir site-empty
 > 'set gitHubPagesSiteDir := baseDirectory.value / "site-empty"'
 > resetFakeGitHub
