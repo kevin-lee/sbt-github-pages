@@ -115,50 +115,31 @@ object GitHubPagesPlugin extends AutoPlugin {
         } yield result
     }.value
 
-  private def decodeJsonToMapOfStringToString(message: String)(jsonString: String): Map[String, String] = {
-    import _root_.io.circe.parser.*
-
-    def errorMessage[A](err: A) =
-      s"""Invalid JSON $message
-         | - ERROR: $err
-         | - Input: $jsonString
-         """.stripMargin
-
-    val headers = returnOrThrowMessageOnlyException(parse(jsonString))(errorMessage).as[Map[String, String]]
-    returnOrThrowMessageOnlyException(headers)(errorMessage)
-  }
-
-  private lazy val forcePushStr = sys.env.getOrElse("GITHUB_PAGES_PUBLISH_FORCE_PUSH", "")
+  @SuppressWarnings(Array("org.wartremover.warts.PlatformDefault"))
+  private[githubpages] def buildDirFilter(dirsToIgnore: Set[String], ignoreDotDirs: Boolean): File => Boolean =
+    if (ignoreDotDirs)
+      (dir: File) => !(dirsToIgnore.contains(dir.getName.toLowerCase) || dir.getName.startsWith("."))
+    else
+      (dir: File) => !dirsToIgnore.contains(dir.getName.toLowerCase)
 
   override lazy val globalSettings: Seq[Def.Setting[?]] = Seq(
     gitHubPagesBranch               := "gh-pages",
     gitHubPagesNoJekyll             := true,
     gitHubPagesPublishCommitMessage :=
-      sys.env.getOrElse("GITHUB_PAGES_PUBLISH_COMMIT_MESSAGE", s"Updated ${gitHubPagesBranch.value}"),
-    gitHubPagesPublishForcePush     :=
-      forcePushStr === "1" || forcePushStr.equalsIgnoreCase("true")
+      GitHubPagesEnv.commitMessage(sys.env, Data.GitHubPagesBranch(gitHubPagesBranch.value)),
+    gitHubPagesPublishForcePush     := GitHubPagesEnv.forcePush(sys.env)
   )
 
   override lazy val projectSettings: Seq[Def.Setting[?]] = Seq(
-    gitHubPagesGitHubBaseUrl      := sys.env.getOrElse("GITHUB_ENT_BASE_URL", GitHubApiConfig.default.baseUrl.baseUrl),
-    gitHubPagesGitHubAuthorizeUrl := sys
-      .env
-      .getOrElse("GITHUB_ENT_AUTHORIZE_URL", GitHubApiConfig.default.authorizeUrl.authorizeUrl),
-    gitHubPagesGitHubAccessTokenUrl                       := sys
-      .env
-      .getOrElse("GITHUB_ENT_ACCESS_TOKEN_URL", GitHubApiConfig.default.accessTokenUrl.accessTokenUrl),
-    gitHubPagesGitHubHeaders                              :=
-      sys
-        .env
-        .get("GITHUB_ENT_HEADERS")
-        .fold(GitHubApiConfig.default.headers.headers)(
-          decodeJsonToMapOfStringToString("for the environment variable 'GITHUB_ENT_HEADERS'")
-        ),
-    gitHubPagesGitHubToken                                := sys.env.get("GITHUB_TOKEN"),
-    gitHubPagesDirsToIgnore                               := defaultDirNamesShouldBeIgnored,
-    gitHubPagesIgnoreDotDirs                              := true,
-    gitHubPagesAcceptedTextExtensions                     := GitHubApi.defaultTextExtensions,
-    gitHubPagesAcceptedTextMaxLength                      := GitHubApi.defaultMaximumLength,
+    gitHubPagesGitHubBaseUrl          := GitHubPagesEnv.baseUrl(sys.env),
+    gitHubPagesGitHubAuthorizeUrl     := GitHubPagesEnv.authorizeUrl(sys.env),
+    gitHubPagesGitHubAccessTokenUrl   := GitHubPagesEnv.accessTokenUrl(sys.env),
+    gitHubPagesGitHubHeaders          := returnOrThrowMessageOnlyException(GitHubPagesEnv.headers(sys.env))(identity),
+    gitHubPagesGitHubToken            := GitHubPagesEnv.gitHubToken(sys.env),
+    gitHubPagesDirsToIgnore           := defaultDirNamesShouldBeIgnored,
+    gitHubPagesIgnoreDotDirs          := true,
+    gitHubPagesAcceptedTextExtensions := GitHubApi.defaultTextExtensions,
+    gitHubPagesAcceptedTextMaxLength  := GitHubApi.defaultMaximumLength,
     gitHubPagesPublishTreeBatchMaxEntries                 := GitHubApi.defaultTreeBatchMaxEntries,
     gitHubPagesPublishTreeBatchMaxBytes                   := GitHubApi.defaultTreeBatchMaxBytes,
     gitHubPagesOrgName                                    := gitRemoteInfo._1,
@@ -174,17 +155,7 @@ object GitHubPagesPlugin extends AutoPlugin {
     },
     gitHubPagesGetCurrentBranch                           := Def.uncached {
       import sys.process.*
-      val currentBranch =
-        sys
-          .env
-          .get("GITHUB_HEAD_REF")
-          .map(_.trim)
-          .filter(_.nonEmpty)
-          .orElse(sys.env.get("GITHUB_REF_NAME"))
-          .map(_.trim)
-          .filter(_.nonEmpty)
-          .getOrElse(List("git", "rev-parse", "--abbrev-ref", "HEAD").!!.trim)
-      currentBranch
+      GitHubPagesEnv.currentBranch(sys.env, List("git", "rev-parse", "--abbrev-ref", "HEAD").!!.trim)
     },
     gitHubPagesUseGithubTokenForGitHubPagesBranchCreation := true,
     gitHubPagesCreateGitHubPagesBranchIfNotExist          := Def.uncached {
@@ -200,105 +171,19 @@ object GitHubPagesPlugin extends AutoPlugin {
       if (gitHubPagesBranchExists.value) {
         logger.info(s">> The GitHub Pages branch (`$ghPagesBranch`) already exists so ignore creating it")
       } else {
-
-        logger.info(
-          s""">> The GitHub Pages branch (`$ghPagesBranch`) does not exist so create it.
-             |>> ------------------------------------------------------------------------------
-             |>> NOTE: If it fails with permission error, please follow the instructions below:
-             |     - visit https://github.com/$orgName/$repoName/settings/actions
-             |     - From `Workflow permissions` section,
-             |       1. Section `Read and write permissions`
-             |       2. Check `Allow GitHub Actions to create and approve pull requests`
-             |       3. Save
-             |>> ------------------------------------------------------------------------------
-             |""".stripMargin
-        )
-
-        if (useGhToken) {
-          if (sys.env.get("GITHUB_TOKEN").map(_.trim).exists(_.nonEmpty)) {
-            logger.info(">> ✅ The required GITHUB_TOKEN environment variable is set.")
-          } else {
-            val errorMessage =
-              raw""">> ❌ The required GITHUB_TOKEN environment variable is not set. Please set it.
-                   |e.g.)
-                   |      - name: Publish to GitHub Pages
-                   |        env:
-                   |          GITHUB_TOKEN: $${{ secrets.GITHUB_TOKEN }}
-                   |
-                   |---
-                   |Or if you're running it locally and your `gh` (GitHub CLI) is already authenticated,
-                   |set `gitHubPagesUseGithubTokenForGitHubPagesBranchCreation` to `false` so it will not use `GITHUB_TOKEN`.
-                   |
-                   |e.g.)
-                   |      gitHubPagesUseGithubTokenForGitHubPagesBranchCreation := false
-                   |""".stripMargin
-
-            failWithMessage(errorMessage)
-          }
-        } else {
-          logger.info(
-            ">> ✅ gitHubPagesUseGithubTokenForGitHubPagesBranchCreation is `false` so ignore checking the availability of `GITHUB_TOKEN`"
-          )
-        }
-
-        logger.info(s">> Current branch=$currentBranch")
-
         import sys.process.*
 
-        // echo ">> Setting up git user"
-        val setGitUserNameCmd = """git config user.name "github-actions[bot]""""
-        logger.info(s">> Running: $setGitUserNameCmd")
-        logger.info(setGitUserNameCmd.!!)
-
-        val setGitUserEmailCmd = """git config user.email "github-actions[bot]@users.noreply.github.com""""
-        logger.info(s">> Running: $setGitUserEmailCmd")
-        logger.info(setGitUserEmailCmd.!!)
-
-        // echo ">> Running: `git checkout --orphan gh-pages`"
-        // git checkout --orphan gh-pages
-        val gitCheckoutOrphanCmd = s"git checkout --orphan $ghPagesBranch"
-        logger.info(s">> Running: $gitCheckoutOrphanCmd")
-        logger.info(gitCheckoutOrphanCmd.!!)
-
-        // echo ">> Running: rm -rf ."
-        // git rm -rf .
-        val gitRmRfDotCmd = "git rm -rf ."
-        logger.info(s">> Running: $gitRmRfDotCmd")
-        logger.info(gitRmRfDotCmd.!!)
-
-        // echo '>> Running: git commit --allow-empty -m "Add gh-pages branch"'
-        // git commit --allow-empty -m "Add gh-pages branch"
-        val gitCommitAllowEmptyCmd = List("git", "commit", "--allow-empty", "-m", s"Add $ghPagesBranch branch")
-        logger.info(s">> Running: ${gitCommitAllowEmptyCmd.mkString(" ")}")
-        logger.info(gitCommitAllowEmptyCmd.!!)
-
-        // echo ">> Running: gh auth setup-git"
-        // gh auth setup-git
-        val ghAuthSetupGitCmd = "gh auth setup-git"
-        logger.info(s">> Running: $ghAuthSetupGitCmd")
-        logger.info(ghAuthSetupGitCmd.!!)
-
-        // echo ">> Running: git push origin gh-pages"
-        // git push origin gh-pages
-
-        val gitPushOriginCmd = List("git", "push", "origin", ghPagesBranch)
-        logger.info(s">> Running: ${gitPushOriginCmd.mkString(" ")}")
-        logger.info(gitPushOriginCmd.!!)
-
-        // echo ">> Switching back to $current_branch"
-        // git checkout "$current_branch"
-        val gitCheckoutCurrentBranchCmd = List("git", "checkout", currentBranch)
-        logger.info(s">> Running: `${gitCheckoutCurrentBranchCmd.mkString(" ")}` to switched back to $currentBranch")
-        logger.info(gitCheckoutCurrentBranchCmd.!!)
-
-        logger.info(
-          s""">> ---------------------------------------------------------------
-             |   Now, please make sure to set up github pages
-             |     - Visit https://github.com/$orgName/$repoName/settings/pages
-             |     - Choose $ghPagesBranch from the `Branch` dropdown
-             |>> ---------------------------------------------------------------
-             |""".stripMargin
-        )
+        GitHubPagesBranchCreator
+          .create(
+            runCommand = _.!!,
+            log = message => logger.info(message),
+            env = sys.env,
+            useGitHubToken = useGhToken,
+            gitHubRepo = Data.GitHubRepo(Data.GitHubRepo.Org(orgName), Data.GitHubRepo.Repo(repoName)),
+            gitHubPagesBranch = Data.GitHubPagesBranch(ghPagesBranch),
+            currentBranch = Data.Branch(currentBranch),
+          )
+          .fold(failWithMessage, identity)
       }
 
     },
@@ -314,12 +199,7 @@ object GitHubPagesPlugin extends AutoPlugin {
       val dirsToIgnore   = gitHubPagesDirsToIgnore.value
       val ignoreDotDirs  = gitHubPagesIgnoreDotDirs.value
       val forcePush      = gitHubPagesPublishForcePush.value
-      @SuppressWarnings(Array("org.wartremover.warts.PlatformDefault"))
-      val dirFilter      =
-        if (ignoreDotDirs)
-          (dir: File) => !(dirsToIgnore.contains(dir.getName.toLowerCase) || dir.getName.startsWith("."))
-        else
-          (dir: File) => !dirsToIgnore.contains(dir.getName.toLowerCase)
+      val dirFilter      = buildDirFilter(dirsToIgnore, ignoreDotDirs)
 
       val textExtensions = gitHubPagesAcceptedTextExtensions.value
       val textMaxLength  = gitHubPagesAcceptedTextMaxLength.value
@@ -448,18 +328,9 @@ object GitHubPagesPlugin extends AutoPlugin {
   private val gitRemoteInfo = {
     import scala.sys.process.*
 
-    val identifier  = """([^\/]+?)"""
-    val GitHubHttps = s"https://github.com/$identifier/$identifier(?:\\.git)?".r
-    val GitHubGit   = s"git://github.com:$identifier/$identifier(?:\\.git)?".r
-    val GitHubSsh   = s"git@github.com:$identifier/$identifier(?:\\.git)?".r
     try {
       val remote = List("git", "ls-remote", "--get-url", "origin").!!.trim()
-      remote match {
-        case GitHubHttps(user, repo) => (user, repo)
-        case GitHubGit(user, repo) => (user, repo)
-        case GitHubSsh(user, repo) => (user, repo)
-        case _ => ("", "")
-      }
+      GitRemote.parseUrl(remote).fold(("", ""))(gitHubRepo => (gitHubRepo.org.org, gitHubRepo.repo.repo))
     } catch {
       case NonFatal(_) => ("", "")
     }
