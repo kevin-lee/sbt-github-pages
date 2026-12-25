@@ -14,11 +14,19 @@ import hedgehog.runner.*
 import io.circe.Json
 import loggerf.logger.CanLog
 import org.http4s.Status
+import org.http4s.ember.core.EmberException
 // `import hedgehog.*` brings `hedgehog.sbt` into scope, which shadows the root `sbt` package.
 import _root_.sbt.io.IO as SbtIo
 
-import java.io.File
+import java.io.{File, IOException}
+import java.net.{ConnectException, UnknownHostException}
+import java.nio.channels.ClosedChannelException
+import java.time.Instant
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLException
 import scala.concurrent.duration.*
+import scala.util.{Failure, Try}
 
 /** @author Kevin Lee
   * @since 2026-12-04
@@ -135,6 +143,40 @@ object GitHubApiSpec extends Properties {
       testDoesBranchExistRetry,
     ),
     /* } #295: Skip unchanged files and retry failed requests */
+    /* #298: Retry after a connection failure, a client timeout or a rate limit response { */
+    example("commitAndPush0 retries each request after a connection failure", testRetryConnectionFailure),
+    example("commitAndPush0 retries after each kind of connection failure and timeout", testRetryKindsOfFailure),
+    example("commitAndPush0 retries when the connection is lost in the middle of a response", testRetryLostInBody),
+    example(
+      "commitAndPush0 returns ConnectionFailure after 3 retries with a longer wait before each retry",
+      testConnectionFailureGivesUp,
+    ),
+    example("commitAndPush0 does not retry another exception", testNoRetryForOtherException),
+    example("commitAndPush0 waits for retry-after when it gets a 403 or a 429", testRetryAfter),
+    example("commitAndPush0 retries each request after a rate limit response", testRetryRateLimitEachRequest),
+    example("commitAndPush0 waits until x-ratelimit-reset when x-ratelimit-remaining is 0", testRateLimitReset),
+    example("commitAndPush0 uses retry-after before x-ratelimit-reset", testRetryAfterBeforeReset),
+    example(
+      "commitAndPush0 waits 1, 2 and 4 minutes and gives up when a 429 does not say how long to wait",
+      testRateLimitWithoutHeaders,
+    ),
+    example("commitAndPush0 waits 1 minute after a 403 with only a rate limit message", testRateLimitMessageOnly),
+    example("commitAndPush0 waits 1 minute when it cannot use the rate limit headers", testRateLimitUnusableHeaders),
+    example("commitAndPush0 fails at once when GitHub asks for a wait that is too long", testRateLimitWaitTooLong),
+    example("commitAndPush0 fails at once when retry-after is an extremely large number", testRetryAfterHuge),
+    example("commitAndPush0 waits when GitHub asks for exactly the longest wait", testRateLimitWaitExactlyMax),
+    example("commitAndPush0 adds up all the rate limit waits of one request", testRateLimitTotalWait),
+    example("commitAndPush0 counts the rate limit waits for each request separately", testRateLimitWaitPerRequest),
+    example("commitAndPush0 does not count the waits after connection failures", testConnectionWaitNotCounted),
+    example("commitAndPush0 does not retry a 403 when x-ratelimit-remaining is not 0", testNoRetryForbiddenRemaining),
+    example(
+      "commitAndPush0 uploads no file when it cannot get the branch tree because of a rate limit or a lost connection",
+      testBranchTreeStopsPublish,
+    ),
+    example("doesBranchExist retries after a connection failure and a rate limit", testDoesBranchExistRetryAll),
+    example("doesBranchExist returns the error when it cannot check the branch", testDoesBranchExistErrors),
+    example("doesBranchExist logs why and when it tries again", testRetryLog),
+    /* } #298: Retry after a connection failure, a client timeout or a rate limit response */
   )
 
   implicit val canLog: CanLog = FakeGitHubServer.noOpCanLog
@@ -162,6 +204,7 @@ object GitHubApiSpec extends Properties {
     baseDir: File,
     forcePush: Boolean,
     treeBatchConfig: Data.TreeBatchConfig = GitHubApi.defaultTreeBatchConfig,
+    maxRateLimitWait: Data.MaxRateLimitWait = GitHubApi.defaultMaxRateLimitWait,
   ): (Either[GitHubError, Option[GitRef]], State) = {
     val program = for {
       state      <- Ref.of[IO, State](State.empty)
@@ -179,6 +222,7 @@ object GitHubApiSpec extends Properties {
                       GitHubApi.essentialHeaders,
                       forcePush,
                       treeBatchConfig,
+                      maxRateLimitWait,
                     )
       finalState <- state.get
     } yield (result, finalState)
@@ -887,7 +931,12 @@ object GitHubApiSpec extends Properties {
       case GHError.JsonParsingError(message, _) if message.contains("not an object") =>
     }
 
-  private def runDoesBranchExist(config: FakeGitHubServer.Config, branch: String): (Boolean, State) =
+  private def runDoesBranchExist(
+    config: FakeGitHubServer.Config,
+    branch: String,
+    log: CanLog = FakeGitHubServer.noOpCanLog,
+  ): (Either[GitHubError, Boolean], State) = {
+    implicit val canLog: CanLog = log
     TestControl
       .executeEmbed(
         for {
@@ -899,25 +948,409 @@ object GitHubApiSpec extends Properties {
                             Data.GitHubRepoWithAuth.AccessToken("test-token").some,
                           ),
                           Data.Branch(branch),
+                          GitHubApi.defaultMaxRateLimitWait,
                         )
           finalState <- state.get
         } yield (exists, finalState)
       )
       .unsafeRunSync()
+  }
 
   def testDoesBranchExist: Result = {
     val config           = FakeGitHubServer.Config.default
     val (exists, _)      = runDoesBranchExist(config, config.branch)
     val (missing, state) = runDoesBranchExist(config, "no-such-branch")
-    Result.all(List(exists ==== true, missing ==== false, state.requests.length ==== 1))
+    Result.all(List(exists ==== Right(true), missing ==== Right(false), state.requests.length ==== 1))
   }
 
   def testDoesBranchExistRetry: Result = {
     val config          = FakeGitHubServer.Config.default.copy(failures = List(serverError("GET", "/branches/", 1)))
     val (exists, state) = runDoesBranchExist(config, config.branch)
-    Result.all(List(exists ==== true, state.requests.length ==== 2))
+    Result.all(List(exists ==== Right(true), state.requests.length ==== 2))
   }
 
   /* } #295: Skip unchanged files and retry failed requests */
+
+  /* #298: Retry after a connection failure, a client timeout or a rate limit response { */
+
+  private val connectionReset: Throwable = new IOException("Connection reset by peer")
+
+  private def rateLimited(
+    method: String,
+    pathPart: String,
+    times: Int,
+    status: Status,
+    message: String,
+    headers: List[(String, String)],
+  ): FakeGitHubServer.Failure =
+    FakeGitHubServer
+      .Failure
+      .withHeaders(
+        method,
+        pathPart,
+        times,
+        status,
+        Json.obj(
+          "message"           -> Json.fromString(message),
+          "documentation_url" -> Json.fromString("https://docs.github.com"),
+        ),
+        headers,
+      )
+
+  private def blobLimited(times: Int, headers: (String, String)*): FakeGitHubServer.Failure =
+    rateLimited("POST", "/git/blobs", times, Status.TooManyRequests, "Too many requests", headers.toList)
+
+  /* Publishes one file that needs an upload. */
+  private def publishLogo(
+    failures: List[FakeGitHubServer.Failure],
+    maxRateLimitWait: FiniteDuration = 1.hour,
+  ): (Either[GitHubError, Option[GitRef]], State) =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(baseDir, List("images/logo.png" -> binaryContent))
+      runCommitAndPush(
+        FakeGitHubServer.Config.default.copy(failures = failures),
+        baseDir,
+        forcePush = false,
+        maxRateLimitWait = Data.MaxRateLimitWait(maxRateLimitWait),
+      )
+    }
+
+  private def blobTimes(state: State): Vector[FiniteDuration] =
+    FakeGitHubServer.requestsTo(state, "POST", "/git/blobs").map(_.at)
+
+  private def blobWaits(state: State): Vector[FiniteDuration] = {
+    val times = blobTimes(state)
+    times.drop(1).zip(times).map { case (next, previous) => next - previous }
+  }
+
+  private def publishedAfter(
+    failures: List[FakeGitHubServer.Failure],
+    maxRateLimitWait: FiniteDuration = 1.hour,
+  )(expectedWaits: FiniteDuration*): Result = {
+    val (result, state) = publishLogo(failures, maxRateLimitWait)
+    Result
+      .all(List(publishedSha(result) ==== published, blobWaits(state) ==== expectedWaits.toVector))
+      .log(s"failures: $failures")
+  }
+
+  /* The virtual clock of TestControl starts at the Unix epoch, so the time of a request is also its Unix time. */
+  private def rateLimitExceededAfter(
+    failures: List[FakeGitHubServer.Failure],
+    maxRateLimitWait: FiniteDuration = 1.hour,
+  )(lastWait: FiniteDuration)(expectedWaits: FiniteDuration*): Result = {
+    val (result, state) = publishLogo(failures, maxRateLimitWait)
+    val expectedRetryAt =
+      blobTimes(state).lastOption.map(at => Instant.EPOCH.plusNanos((at + lastWait).toNanos))
+    Result.all(
+      List(
+        Result
+          .assert(result match {
+            case Left(GitHubError.RateLimitExceeded(_, _, retryAt, _)) =>
+              expectedRetryAt.exists(_.toEpochMilli === retryAt.toEpochMilli)
+            case Left(_) | Right(_) => false
+          })
+          .log(s"result: $result, expected retryAt: $expectedRetryAt"),
+        blobWaits(state) ==== expectedWaits.toVector,
+        FakeGitHubServer.updateReferenceRequests(state) ==== Right(List.empty[UpdateReferenceRequest]),
+      )
+    )
+  }
+
+  private def eachRequestIsRetried(failure: (String, String) => FakeGitHubServer.Failure): Result =
+    Result.all(
+      everyRequest.map {
+        case (method, pathPart) =>
+          val (result, state) = publishLogo(List(failure(method, pathPart)))
+          Result
+            .all(
+              List(
+                publishedSha(result) ==== published,
+                FakeGitHubServer.requestsTo(state, method, pathPart).length ==== 3,
+              )
+            )
+            .log(s"$method $pathPart")
+      }
+    )
+
+  def testRetryConnectionFailure: Result =
+    eachRequestIsRetried(FakeGitHubServer.Failure.raise(_, _, 2, connectionReset))
+
+  def testRetryKindsOfFailure: Result =
+    Result.all(
+      List(
+        new ConnectException("Connection refused"),
+        new UnknownHostException("api.github.com"),
+        new ClosedChannelException(),
+        new SSLException("Connection closed"),
+        new TimeoutException("Timed Out on EmberClient Header Receive Timeout: 45 seconds"),
+        EmberException.ReachedEndOfStream(),
+        EmberException.EmptyStream(),
+        EmberException.ReadTimeout(1.minute),
+      ).map(err => publishedAfter(List(FakeGitHubServer.Failure.raise("POST", "/git/blobs", 1, err)))(2.seconds))
+    )
+
+  def testRetryLostInBody: Result =
+    publishedAfter(
+      List(FakeGitHubServer.Failure("POST", "/git/blobs", 1, IO.pure(FakeGitHubServer.lostInBody)))
+    )(2.seconds)
+
+  def testConnectionFailureGivesUp: Result = {
+    val (result, state) =
+      publishLogo(List(FakeGitHubServer.Failure.raise("POST", "/git/blobs", Int.MaxValue, connectionReset)))
+    Result.all(
+      List(
+        result.matchPattern {
+          case Left(GitHubError.ConnectionFailure("uploading images/logo.png", err))
+               if err.getMessage === "Connection reset by peer" =>
+        },
+        blobWaits(state) ==== Vector(2.seconds, 4.seconds, 8.seconds),
+        FakeGitHubServer.updateReferenceRequests(state) ==== Right(List.empty[UpdateReferenceRequest]),
+      )
+    )
+  }
+
+  def testNoRetryForOtherException: Result = {
+    val attempted = Try(
+      publishLogo(
+        List(FakeGitHubServer.Failure.raise("POST", "/git/blobs", 1, new IllegalStateException("not a connection")))
+      )
+    )
+    attempted.matchPattern {
+      case Failure(err: IllegalStateException) if err.getMessage === "not a connection" =>
+    }
+  }
+
+  def testRetryAfter: Result =
+    Result.all(
+      for {
+        status <- List(Status.Forbidden, Status.TooManyRequests)
+        header <- List("retry-after", "Retry-After")
+      } yield publishedAfter(
+        List(rateLimited("POST", "/git/blobs", 2, status, "Please wait", List(header -> "90")))
+      )(90.seconds, 90.seconds)
+    )
+
+  def testRetryRateLimitEachRequest: Result =
+    eachRequestIsRetried(
+      rateLimited(_, _, 2, Status.Forbidden, "Please wait", List("retry-after" -> "60"))
+    )
+
+  /* The first upload is at 1 second, because the publish waits 1 second before each upload. */
+  def testRateLimitReset: Result =
+    Result.all(
+      List(Status.Forbidden, Status.TooManyRequests).map(status =>
+        publishedAfter(
+          List(
+            rateLimited(
+              "POST",
+              "/git/blobs",
+              1,
+              status,
+              "Please wait",
+              List("x-ratelimit-remaining" -> "0", "x-ratelimit-reset" -> "1801"),
+            )
+          )
+        )(30.minutes)
+      )
+    )
+
+  def testRetryAfterBeforeReset: Result =
+    publishedAfter(
+      List(blobLimited(1, "retry-after" -> "75", "x-ratelimit-remaining" -> "0", "x-ratelimit-reset" -> "1801"))
+    )(75.seconds)
+
+  def testRateLimitWithoutHeaders: Result =
+    rateLimitExceededAfter(List(blobLimited(Int.MaxValue)))(8.minutes)(1.minute, 2.minutes, 4.minutes)
+
+  def testRateLimitMessageOnly: Result =
+    Result.all(
+      List(
+        "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
+        "API Rate Limit exceeded for installation ID 1.",
+        "You have triggered an abuse detection mechanism.",
+      ).map(message =>
+        publishedAfter(
+          List(rateLimited("POST", "/git/blobs", 1, Status.Forbidden, message, List.empty[(String, String)]))
+        )(1.minute)
+      )
+    )
+
+  def testRateLimitUnusableHeaders: Result =
+    Result.all(
+      List(
+        List("retry-after"           -> "soon"),
+        List("retry-after"           -> "-5"),
+        List("x-ratelimit-remaining" -> "0"),
+        List("x-ratelimit-remaining" -> "0", "x-ratelimit-reset"  -> "tomorrow"),
+        List("x-ratelimit-remaining" -> "0", "x-ratelimit-reset"  -> "0"),
+        List("x-ratelimit-remaining" -> "12", "x-ratelimit-reset" -> "1801"),
+      ).map(headers => publishedAfter(List(blobLimited(1, headers*)))(1.minute))
+    )
+
+  def testRateLimitWaitTooLong: Result =
+    Result.all(
+      List(
+        rateLimitExceededAfter(List(blobLimited(1, "retry-after" -> "3601")))(3601.seconds)(),
+        rateLimitExceededAfter(
+          List(blobLimited(1, "x-ratelimit-remaining" -> "0", "x-ratelimit-reset" -> "7201"))
+        )(2.hours)(),
+        rateLimitExceededAfter(List(blobLimited(1)), maxRateLimitWait = 59.seconds)(1.minute)(),
+      )
+    )
+
+  def testRetryAfterHuge: Result = {
+    val (result, state) = publishLogo(List(blobLimited(1, "retry-after" -> Long.MaxValue.toString)))
+    Result.all(
+      List(
+        result.matchPattern { case Left(GitHubError.RateLimitExceeded(_, _, _, _)) => },
+        blobTimes(state).length ==== 1,
+      )
+    )
+  }
+
+  def testRateLimitWaitExactlyMax: Result =
+    publishedAfter(List(blobLimited(1, "retry-after" -> "3600")))(1.hour)
+
+  def testRateLimitTotalWait: Result =
+    rateLimitExceededAfter(List(blobLimited(Int.MaxValue, "retry-after" -> "2400")))(40.minutes)(40.minutes)
+
+  def testRateLimitWaitPerRequest: Result = {
+    val headers         = List("retry-after" -> "2400")
+    val (result, state) = publishLogo(
+      List(
+        rateLimited("POST", "/git/blobs", 1, Status.Forbidden, "Please wait", headers),
+        rateLimited("POST", "/git/trees", 1, Status.Forbidden, "Please wait", headers),
+      )
+    )
+    Result.all(
+      List(
+        publishedSha(result) ==== published,
+        FakeGitHubServer.requestsTo(state, "POST", "/git/blobs").length ==== 2,
+        FakeGitHubServer.requestsTo(state, "POST", "/git/trees").length ==== 2,
+      )
+    )
+  }
+
+  def testConnectionWaitNotCounted: Result =
+    publishedAfter(
+      List(FakeGitHubServer.Failure.raise("POST", "/git/blobs", 2, connectionReset)),
+      maxRateLimitWait = 1.second,
+    )(2.seconds, 4.seconds)
+
+  def testNoRetryForbiddenRemaining: Result = {
+    val (result, state) = publishLogo(
+      List(
+        rateLimited(
+          "POST",
+          "/git/blobs",
+          1,
+          Status.Forbidden,
+          "Resource not accessible by integration",
+          List("x-ratelimit-remaining" -> "4999", "x-ratelimit-reset" -> "1801"),
+        )
+      )
+    )
+    Result.all(
+      List(
+        result.matchPattern {
+          case Left(GitHubError.RequestFailure(GHError.ForbiddenError("Resource not accessible by integration", _))) =>
+        },
+        blobTimes(state).length ==== 1,
+      )
+    )
+  }
+
+  def testBranchTreeStopsPublish: Result = {
+    val (limited, limitedState) = publishLogo(
+      List(rateLimited("GET", "/git/trees/", 1, Status.Forbidden, "Please wait", List("retry-after" -> "7200")))
+    )
+    val (lost, lostState)       =
+      publishLogo(List(FakeGitHubServer.Failure.raise("GET", "/git/trees/", Int.MaxValue, connectionReset)))
+    Result.all(
+      List(
+        limited.matchPattern { case Left(GitHubError.RateLimitExceeded(_, _, _, _)) => },
+        FakeGitHubServer.requestsTo(limitedState, "GET", "/git/trees/").length ==== 1,
+        limitedState.requests.count(_.method === "POST") ==== 0,
+        lost.matchPattern { case Left(GitHubError.ConnectionFailure(_, _)) => },
+        FakeGitHubServer.requestsTo(lostState, "GET", "/git/trees/").length ==== 4,
+        lostState.requests.count(_.method === "POST") ==== 0,
+      )
+    )
+  }
+
+  private def checkBranch(failure: FakeGitHubServer.Failure): (Either[GitHubError, Boolean], State) = {
+    val config = FakeGitHubServer.Config.default.copy(failures = List(failure))
+    runDoesBranchExist(config, config.branch)
+  }
+
+  def testDoesBranchExistRetryAll: Result =
+    Result.all(
+      List(
+        FakeGitHubServer.Failure.raise("GET", "/branches/", 2, connectionReset),
+        rateLimited("GET", "/branches/", 2, Status.Forbidden, "Please wait", List("retry-after" -> "60")),
+      ).map { failure =>
+        val (exists, state) = checkBranch(failure)
+        Result.all(List(exists ==== Right(true), state.requests.length ==== 3))
+      }
+    )
+
+  def testDoesBranchExistErrors: Result = {
+    val (limited, limitedState) = checkBranch(
+      rateLimited("GET", "/branches/", 1, Status.Forbidden, "Please wait", List("retry-after" -> "7200"))
+    )
+    val (lost, lostState)       =
+      checkBranch(FakeGitHubServer.Failure.raise("GET", "/branches/", Int.MaxValue, connectionReset))
+    val (unauthorized, _)       = checkBranch(
+      rateLimited("GET", "/branches/", 1, Status.Unauthorized, "Bad credentials", List.empty[(String, String)])
+    )
+    val (serverFailed, _)       = checkBranch(serverError("GET", "/branches/", Int.MaxValue))
+    Result.all(
+      List(
+        limited.matchPattern { case Left(GitHubError.RateLimitExceeded(_, _, _, _)) => },
+        limitedState.requests.length ==== 1,
+        lost.matchPattern { case Left(GitHubError.ConnectionFailure(_, _)) => },
+        lostState.requests.length ==== 4,
+        unauthorized.matchPattern {
+          case Left(GitHubError.RequestFailure(GHError.UnauthorizedError("Bad credentials", _))) =>
+        },
+        serverFailed.matchPattern { case Left(GitHubError.RequestFailure(GHError.UnhandledResponseError(_, _))) => },
+      )
+    )
+  }
+
+  def testRetryLog: Result = {
+    val warnings = new AtomicReference(Vector.empty[String])
+    val config   = FakeGitHubServer
+      .Config
+      .default
+      .copy(failures =
+        List(
+          FakeGitHubServer.Failure.raise("GET", "/branches/", 1, connectionReset),
+          rateLimited(
+            "GET",
+            "/branches/",
+            2,
+            Status.TooManyRequests,
+            "Slow down",
+            List("retry-after" -> "2400"),
+          ),
+          serverError("GET", "/branches/", 3),
+        )
+      )
+    val _        = runDoesBranchExist(config, config.branch, FakeGitHubServer.warningsTo(warnings))
+    warnings.get() ==== Vector(
+      "GitHubError: The connection to GitHub failed when checking the 'gh-pages' branch - " +
+        "java.io.IOException: Connection reset by peer. " +
+        "Trying again in 2 seconds (at 1970-01-01T00:00:02Z, retry 1/3)",
+      "GitHub limits the requests when checking the 'gh-pages' branch (status code: 429). GitHub's message: Slow down. " +
+        "Trying again in 40 minutes (at 1970-01-01T00:40:02Z, retry 2/3)",
+      "GitHub failed when checking the 'gh-pages' branch (status code: 502). " +
+        "GitHubError: Access GitHub API has failed - " +
+        "UnhandledResponseError(Unhandled status code 502, {\"message\":\"Server Error\"}). " +
+        "Trying again in 8 seconds (at 1970-01-01T00:40:10Z, retry 3/3)",
+    )
+  }
+
+  /* } #298: Retry after a connection failure, a client timeout or a rate limit response */
 
 }

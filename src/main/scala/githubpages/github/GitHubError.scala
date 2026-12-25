@@ -3,9 +3,11 @@ package githubpages.github
 import errors.StackTraceToString
 import filef.FileError
 import github4s.GHError
-import githubpages.github.Data.{Branch, GitHubPagesBranch, GitHubRepo}
+import githubpages.github.Data.{Branch, GitHubPagesBranch, GitHubRepo, MaxRateLimitWait}
+import io.circe.parser.parse
 
 import java.io.File
+import java.time.Instant
 import scala.io.AnsiColor
 
 /** @author Kevin Lee
@@ -52,6 +54,29 @@ object GitHubError {
 
   final case class PagePublishBranchNotExist(gitHubRepo: GitHubRepo, branch: GitHubPagesBranch) extends GitHubError
 
+  final case class ConnectionFailure(forWhat: String, throwable: Throwable) extends GitHubError
+  object ConnectionFailure {
+    private[GitHubError] def apply(forWhat: String, throwable: Throwable): GitHubError =
+      new ConnectionFailure(forWhat, throwable)
+  }
+
+  /** @param retryAt when GitHub accepts requests again */
+  final case class RateLimitExceeded(
+    forWhat: String,
+    ghError: GHError,
+    retryAt: Instant,
+    maxRateLimitWait: MaxRateLimitWait,
+  ) extends GitHubError
+  object RateLimitExceeded {
+    private[GitHubError] def apply(
+      forWhat: String,
+      ghError: GHError,
+      retryAt: Instant,
+      maxRateLimitWait: MaxRateLimitWait,
+    ): GitHubError =
+      new RateLimitExceeded(forWhat, ghError, retryAt, maxRateLimitWait)
+  }
+
   def nonFatalThrowable(message: String, throwable: Throwable): GitHubError =
     NonFatalThrowable(message, throwable)
 
@@ -67,6 +92,31 @@ object GitHubError {
 
   def pagePublishBranchNotExist(gitHubRepo: GitHubRepo, branch: GitHubPagesBranch): GitHubError =
     PagePublishBranchNotExist(gitHubRepo, branch)
+
+  def connectionFailure(forWhat: String, throwable: Throwable): GitHubError = ConnectionFailure(forWhat, throwable)
+
+  def rateLimitExceeded(
+    forWhat: String,
+    ghError: GHError,
+    retryAt: Instant,
+    maxRateLimitWait: MaxRateLimitWait,
+  ): GitHubError =
+    RateLimitExceeded(forWhat, ghError, retryAt, maxRateLimitWait)
+
+  /* An anonymous class has no readable name, so this uses the name of its parent. */
+  private def renderThrowable(throwable: Throwable): String = {
+    val throwableClass = throwable.getClass
+    val className      =
+      if (throwableClass.isAnonymousClass) throwableClass.getSuperclass.getName else throwableClass.getName
+    Option(throwable.getMessage).fold(className)(message => s"$className: $message")
+  }
+
+  /** The message that GitHub sent. github4s does not decode the body of a `429` response, so this does it. */
+  private[github] def messageFromGitHub(ghError: GHError): String = ghError match {
+    case GHError.UnhandledResponseError(message, body) =>
+      parse(body).flatMap(_.hcursor.get[String]("message")).getOrElse(message)
+    case _ => ghError.getMessage
+  }
 
   def render(gitHubError: GitHubError): String = gitHubError match {
     case NonFatalThrowable(message, throwable) =>
@@ -99,6 +149,15 @@ object GitHubError {
          |To create it, please ${AnsiColor.BLUE}visit the following link${AnsiColor.RESET} and read sbt-github-pages document.
          |${AnsiColor.BLUE}https://sbt-github-pages.kevinly.dev/docs/run#create-gh-pages-branch${AnsiColor.RESET}
          |""".stripMargin
+
+    case ConnectionFailure(forWhat, throwable) =>
+      s"GitHubError: The connection to GitHub failed when $forWhat - ${renderThrowable(throwable)}"
+
+    case RateLimitExceeded(forWhat, ghError, retryAt, maxRateLimitWait) =>
+      s"GitHubError: GitHub limits the requests, so $forWhat failed. " +
+        s"Try again after ${retryAt.toString}. " +
+        s"One request waits at most ${maxRateLimitWait.maxRateLimitWait.toCoarsest.toString} in total " +
+        s"(gitHubPagesPublishMaxRateLimitWait). GitHub's message: ${messageFromGitHub(ghError)}"
   }
 
 }

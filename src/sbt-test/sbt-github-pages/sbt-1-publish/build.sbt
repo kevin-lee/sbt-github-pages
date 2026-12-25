@@ -4,6 +4,9 @@ lazy val checkBatchedByMaxEntries = taskKey[Unit]("Check the tree requests made 
 lazy val checkBatchedByMaxBytes   = taskKey[Unit]("Check the tree requests made with gitHubPagesPublishTreeBatchMaxBytes := 1200")
 lazy val setBranchFilesFromSite   = taskKey[Unit]("Make the GitHub Pages branch have the same files as the site")
 lazy val checkNothingUploaded     = taskKey[Unit]("Check that publishing an unchanged site uploads no file")
+lazy val setFaults                = taskKey[Unit]("Make the next tree requests fail: dropped connection, rate limit, no response in time, cut response")
+lazy val setRateLimit             = taskKey[Unit]("Make GitHub limit the next tree request and ask for a wait of 1 second")
+lazy val checkFaultsUsed          = taskKey[Unit]("Check that every fault was used")
 
 def failIfAny(failures: List[String]): Unit =
   if (failures.nonEmpty) sys.error(failures.mkString("\n", "\n", ""))
@@ -27,6 +30,9 @@ lazy val root = (project in file("."))
       failIfAny(FakeGitHub.checkPublish(gitHubPagesSiteDir.value, 2, 1000000, Some(3))),
     setBranchFilesFromSite                := FakeGitHub.setBranchFilesFromSite(gitHubPagesSiteDir.value),
     checkNothingUploaded                  := failIfAny(FakeGitHub.checkNothingUploaded(gitHubPagesSiteDir.value)),
+    setFaults                             := FakeGitHub.setFaults(),
+    setRateLimit                          := FakeGitHub.setRateLimit(),
+    checkFaultsUsed                       := failIfAny(FakeGitHub.checkFaultsUsed()),
     checkBatchedByMaxBytes                :=
       failIfAny(FakeGitHub.checkPublish(gitHubPagesSiteDir.value, 100, 1200, None)),
   )

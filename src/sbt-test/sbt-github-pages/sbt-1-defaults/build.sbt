@@ -33,6 +33,7 @@ lazy val root = (project in file("."))
           true,
         ),
         expect("gitHubPagesPublishRequestTimeout", gitHubPagesPublishRequestTimeout.value, 3.minutes),
+        expect("gitHubPagesPublishMaxRateLimitWait", gitHubPagesPublishMaxRateLimitWait.value, 1.hour),
         expect("gitHubPagesOrgName", gitHubPagesOrgName.value, "kevin-lee"),
         expect("gitHubPagesRepoName", gitHubPagesRepoName.value, "sbt-github-pages"),
         expect("gitHubPagesSiteDir", gitHubPagesSiteDir.value, baseDirectory.value / "site"),

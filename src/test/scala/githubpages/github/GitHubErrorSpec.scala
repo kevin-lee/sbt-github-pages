@@ -5,7 +5,9 @@ import github4s.GHError
 import hedgehog.*
 import hedgehog.runner.*
 
-import java.io.File
+import java.io.{File, IOException}
+import java.time.Instant
+import scala.concurrent.duration.*
 
 /** @author Kevin Lee
   * @since 2026-07-10
@@ -24,6 +26,22 @@ object GitHubErrorSpec extends Properties {
     example("GitHubError.render(FileHandling) reports the context and the FileError", testRenderFileHandling),
     example("GitHubError.render(BranchNotFound) names the branch and the repo", testRenderBranchNotFound),
     example("GitHubError.render(PagePublishBranchNotExist) names the branch and the repo", testRenderPageBranch),
+    example(
+      "GitHubError.render(ConnectionFailure) reports the request and the exception without the stack trace",
+      testRenderConnectionFailure,
+    ),
+    example(
+      "GitHubError.render(RateLimitExceeded) reports when to try again and the setting to change",
+      testRenderRateLimitExceeded,
+    ),
+    example(
+      "GitHubError.render(ConnectionFailure) names the parent of an anonymous exception class",
+      testRenderConnectionFailureAnonymous,
+    ),
+    example(
+      "GitHubError.render(RateLimitExceeded) shows GitHub's message from the body of a 429",
+      testRenderRateLimitExceeded429,
+    ),
   )
 
   private def gitHubRepo: Data.GitHubRepo =
@@ -83,5 +101,50 @@ object GitHubErrorSpec extends Properties {
       .and(Result.assert(rendered.contains("kevin-lee/sbt-github-pages")))
       .log(s"rendered=$rendered")
   }
+
+  def testRenderConnectionFailure: Result =
+    GitHubError.render(
+      GitHubError.connectionFailure("uploading images/logo.png", new IOException("Connection reset"))
+    ) ==== "GitHubError: The connection to GitHub failed when uploading images/logo.png - " +
+      "java.io.IOException: Connection reset"
+
+  def testRenderRateLimitExceeded: Result =
+    GitHubError.render(
+      GitHubError.rateLimitExceeded(
+        "uploading images/logo.png",
+        GHError.ForbiddenError("You have exceeded a secondary rate limit.", "https://docs.github.com"),
+        Instant.parse("2026-12-26T01:40:00Z"),
+        Data.MaxRateLimitWait(1.hour),
+      )
+    ) ==== "GitHubError: GitHub limits the requests, so uploading images/logo.png failed. " +
+      "Try again after 2026-12-26T01:40:00Z. " +
+      "One request waits at most 1 hour in total (gitHubPagesPublishMaxRateLimitWait). " +
+      "GitHub's message: You have exceeded a secondary rate limit."
+
+  /* The Ember client raises an anonymous subclass of ClosedChannelException. */
+  def testRenderConnectionFailureAnonymous: Result =
+    GitHubError.render(
+      GitHubError.connectionFailure("creating the tree", new IOException("Remote Disconnect") {})
+    ) ==== "GitHubError: The connection to GitHub failed when creating the tree - " +
+      "java.io.IOException: Remote Disconnect"
+
+  def testRenderRateLimitExceeded429: Result =
+    Result.all(
+      List(
+        """{"message":"Slow down."}""" -> "GitHub's message: Slow down.",
+        "not JSON"                     -> "GitHub's message: Unhandled status code 429",
+      ).map {
+        case (body, expected) =>
+          val rendered = GitHubError.render(
+            GitHubError.rateLimitExceeded(
+              "creating the tree",
+              GHError.UnhandledResponseError("Unhandled status code 429", body),
+              Instant.EPOCH,
+              Data.MaxRateLimitWait(1.hour),
+            )
+          )
+          Result.assert(rendered.endsWith(expected)).log(s"rendered=$rendered")
+      }
+    )
 
 }
