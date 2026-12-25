@@ -7,6 +7,7 @@ import github4s.domain.*
 import io.circe.Json
 import io.circe.parser.decode
 import io.circe.syntax.*
+import loggerf.Level
 import loggerf.logger.CanLog
 import org.http4s.*
 import org.http4s.Status
@@ -16,6 +17,7 @@ import org.http4s.dsl.io.*
 import org.typelevel.ci.CIString
 
 import java.io.IOException
+import java.util.Base64
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.FiniteDuration
 
@@ -127,19 +129,25 @@ object FakeGitHubServer {
     override def error(throwable: Throwable)(message: => String): Unit = ()
   }
 
-  /** Adds each warning to `warnings` and ignores the other messages. */
-  def warningsTo(warnings: AtomicReference[Vector[String]]): CanLog = new CanLog {
-    override def debug(message: => String): Unit                       = ()
-    override def debug(throwable: Throwable)(message: => String): Unit = ()
-    override def info(message: => String): Unit                        = ()
-    override def info(throwable: Throwable)(message: => String): Unit  = ()
-    override def warn(message: => String): Unit                        = {
-      val _ = warnings.updateAndGet(_ :+ message)
+  final case class LogEntry(level: Level, message: String)
+
+  /** Adds each message with its level to `entries`. */
+  def logTo(entries: AtomicReference[Vector[LogEntry]]): CanLog = new CanLog {
+    private def add(level: Level, message: String): Unit               = {
+      val _ = entries.updateAndGet(_ :+ LogEntry(level, message))
     }
-    override def warn(throwable: Throwable)(message: => String): Unit  = warn(message)
-    override def error(message: => String): Unit                       = ()
-    override def error(throwable: Throwable)(message: => String): Unit = ()
+    override def debug(message: => String): Unit                       = add(Level.debug, message)
+    override def debug(throwable: Throwable)(message: => String): Unit = add(Level.debug, message)
+    override def info(message: => String): Unit                        = add(Level.info, message)
+    override def info(throwable: Throwable)(message: => String): Unit  = add(Level.info, message)
+    override def warn(message: => String): Unit                        = add(Level.warn, message)
+    override def warn(throwable: Throwable)(message: => String): Unit  = add(Level.warn, message)
+    override def error(message: => String): Unit                       = add(Level.error, message)
+    override def error(throwable: Throwable)(message: => String): Unit = add(Level.error, message)
   }
+
+  def messagesOf(level: Level, entries: AtomicReference[Vector[LogEntry]]): Vector[String] =
+    entries.get().collect { case LogEntry(`level`, message) => message }
 
   private val someUrl: String = "https://api.github.com/some-url"
 
@@ -151,7 +159,7 @@ object FakeGitHubServer {
       "object"  -> Json.obj("type" -> "commit".asJson, "sha" -> sha.asJson, "url" -> someUrl.asJson),
     )
 
-  private def refInfoJson(sha: String): Json = Json.obj("sha" -> sha.asJson, "url" -> someUrl.asJson)
+  def refInfoJson(sha: String): Json = Json.obj("sha" -> sha.asJson, "url" -> someUrl.asJson)
 
   private val authorJson: Json =
     Json.obj("date" -> "2026-12-04T00:00:00Z".asJson, "name" -> "test".asJson, "email" -> "test@test.test".asJson)
@@ -336,5 +344,15 @@ object FakeGitHubServer {
 
   def blobRequestCount(state: State): Int =
     state.requests.count(r => r.method === "POST" && r.path.endsWith("/git/blobs"))
+
+  /** The content of each blob request in the order that the server got them */
+  def blobContents(state: State): Either[String, List[Vector[Byte]]] =
+    requestsTo(state, "POST", "/git/blobs")
+      .toList
+      .traverse(r =>
+        decode[Json](r.body)
+          .flatMap(_.hcursor.get[String]("content"))
+          .bimap(_.getMessage, content => Base64.getDecoder.decode(content).toVector)
+      )
 
 }
