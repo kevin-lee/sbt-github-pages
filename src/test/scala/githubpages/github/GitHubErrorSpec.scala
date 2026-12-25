@@ -17,6 +17,10 @@ object GitHubErrorSpec extends Properties {
     example("GitHubError.render(MessageOnly) reports the message", testRenderMessageOnly),
     example("GitHubError.render(RelativePathNotFound) names the file", testRenderRelativePathNotFound),
     example("GitHubError.render(RequestFailure) reports the GHError", testRenderRequestFailure),
+    example(
+      "GitHubError.render(RequestFailure) shows only GitHub's message for a 422 without errors",
+      testRenderRequestFailureMessageOnly422,
+    ),
     example("GitHubError.render(FileHandling) reports the context and the FileError", testRenderFileHandling),
     example("GitHubError.render(BranchNotFound) names the branch and the repo", testRenderBranchNotFound),
     example("GitHubError.render(PagePublishBranchNotExist) names the branch and the repo", testRenderPageBranch),
@@ -48,6 +52,11 @@ object GitHubErrorSpec extends Properties {
       .and(Result.assert(rendered.contains("bad credentials")))
       .log(s"rendered=$rendered")
   }
+
+  def testRenderRequestFailureMessageOnly422: Result =
+    GitHubError.render(
+      GitHubError.requestFailure(GHError.UnprocessableEntityError("Sorry, your request timed out.", Nil))
+    ) ==== "GitHubError: Access GitHub API has failed - 422: Sorry, your request timed out."
 
   def testRenderFileHandling: Result = {
     val rendered =

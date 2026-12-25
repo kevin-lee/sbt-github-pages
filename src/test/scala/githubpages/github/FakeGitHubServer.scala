@@ -8,9 +8,12 @@ import io.circe.parser.decode
 import io.circe.syntax.*
 import loggerf.logger.CanLog
 import org.http4s.*
+import org.http4s.Status
 import org.http4s.circe.*
 import org.http4s.client.Client
 import org.http4s.dsl.io.*
+
+import scala.concurrent.duration.FiniteDuration
 
 /** A fake GitHub API server for the Git Database API calls that `GitHubApi.commitAndPush0` makes.
   * It records every request so a test can check what was sent to GitHub.
@@ -20,7 +23,17 @@ import org.http4s.dsl.io.*
   */
 object FakeGitHubServer {
 
-  final case class RecordedRequest(method: String, path: String, body: String)
+  /** @param at when the server got the request */
+  final case class RecordedRequest(method: String, path: String, body: String, at: FiniteDuration)
+
+  /** An entry of the tree of the branch before the test publishes. */
+  final case class BranchEntry(path: String, mode: String, entryType: String, sha: String)
+  object BranchEntry {
+    def file(path: String, sha: String): BranchEntry = BranchEntry(path, "100644", "blob", sha)
+  }
+
+  /** The server fails the first `times` requests that have the `method` and a path with `pathPart`. */
+  final case class Failure(method: String, pathPart: String, times: Int, status: Status, body: Json)
 
   final case class State(requests: Vector[RecordedRequest], blobCount: Int, treeCount: Int, commitCount: Int)
   object State {
@@ -39,10 +52,23 @@ object FakeGitHubServer {
     headSha: String,
     maxTreeEntries: Int,
     maxTreeRequestBytes: Int,
+    branchEntries: List[BranchEntry],
+    isBranchTreeTruncated: Boolean,
+    failures: List[Failure],
   )
   object Config {
     def default: Config =
-      Config("test-org", "test-repo", "gh-pages", "head-commit-sha", Int.MaxValue, Int.MaxValue)
+      Config(
+        "test-org",
+        "test-repo",
+        "gh-pages",
+        "head-commit-sha",
+        Int.MaxValue,
+        Int.MaxValue,
+        List.empty[BranchEntry],
+        isBranchTreeTruncated = false,
+        List.empty[Failure],
+      )
   }
 
   /* The response GitHub sent in https://github.com/kevin-lee/sbt-github-pages/issues/290 */
@@ -98,6 +124,31 @@ object FakeGitHubServer {
   private def treeResultJson(sha: String): Json =
     Json.obj("sha" -> sha.asJson, "url" -> someUrl.asJson, "tree" -> Json.arr())
 
+  private def branchTreeJson(config: Config): Json =
+    Json.obj(
+      "sha"       -> config.headSha.asJson,
+      "url"       -> someUrl.asJson,
+      "tree"      -> config
+        .branchEntries
+        .map { entry =>
+          Json.obj(
+            "path" -> entry.path.asJson,
+            "mode" -> entry.mode.asJson,
+            "type" -> entry.entryType.asJson,
+            "sha"  -> entry.sha.asJson,
+            "url"  -> someUrl.asJson,
+          )
+        }
+        .asJson,
+      "truncated" -> config.isBranchTreeTruncated.asJson,
+    )
+
+  private def findFailure(config: Config, state: State, request: RecordedRequest): Option[Failure] =
+    config.failures.find { failure =>
+      def isMatched(r: RecordedRequest): Boolean = r.method === failure.method && r.path.contains(failure.pathPart)
+      isMatched(request) && state.requests.count(isMatched) <= failure.times
+    }
+
   def treeSha(n: Int): String   = s"tree-sha-$n"
   def blobSha(n: Int): String   = s"blob-sha-$n"
   def commitSha(n: Int): String = s"commit-sha-$n"
@@ -111,12 +162,25 @@ object FakeGitHubServer {
 
     HttpApp[IO] { request =>
       for {
-        body     <- request.bodyText.compile.string
-        _        <-
-          state.update(s =>
-            s.copy(requests = s.requests :+ RecordedRequest(request.method.name, request.uri.path.renderString, body))
-          )
-        response <- (request.method, request.uri.path) match {
+        body <- request.bodyText.compile.string
+        now  <- IO.monotonic
+        recorded = RecordedRequest(request.method.name, request.uri.path.renderString, body, now)
+        newState <- state.updateAndGet(s => s.copy(requests = s.requests :+ recorded))
+        failure = findFailure(config, newState, recorded)
+        response <- failure.fold((request.method, request.uri.path) match {
+                      case (GET, path)
+                           if path === Root / "repos" / config.org / config.repo / "branches" / config.branch =>
+                        Ok(
+                          Json.obj(
+                            "name"   -> config.branch.asJson,
+                            "commit" -> Json.obj("sha" -> config.headSha.asJson, "url" -> someUrl.asJson),
+                          )
+                        )
+
+                      case (GET, path) if path === repoPath / "trees" / config.headSha =>
+                        if (request.params.contains("recursive")) Ok(branchTreeJson(config))
+                        else badRequest("The test expects a recursive tree request")
+
                       case (GET, path) if path === repoPath / "refs" / "heads" / config.branch =>
                         Ok(refJson(config, config.headSha))
 
@@ -168,7 +232,7 @@ object FakeGitHubServer {
                         NotFound(
                           Json.obj("message" -> s"Not Found: ${method.name} ${path.renderString}".asJson)
                         )
-                    }
+                    })(failed => IO.pure(Response[IO](failed.status).withEntity(failed.body)))
       } yield response
     }
   }
@@ -201,6 +265,9 @@ object FakeGitHubServer {
       .toList
       .traverse(r => decode[UpdateReferenceRequest](r.body).leftMap(_.getMessage))
   }
+
+  def requestsTo(state: State, method: String, pathPart: String): Vector[RecordedRequest] =
+    state.requests.filter(r => r.method === method && r.path.contains(pathPart))
 
   def blobRequestCount(state: State): Int =
     state.requests.count(r => r.method === "POST" && r.path.endsWith("/git/blobs"))

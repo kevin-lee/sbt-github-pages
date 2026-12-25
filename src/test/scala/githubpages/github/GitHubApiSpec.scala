@@ -11,11 +11,14 @@ import github4s.domain.{Ref as GitRef, *}
 import githubpages.github.FakeGitHubServer.State
 import hedgehog.*
 import hedgehog.runner.*
+import io.circe.Json
 import loggerf.logger.CanLog
+import org.http4s.Status
 // `import hedgehog.*` brings `hedgehog.sbt` into scope, which shadows the root `sbt` package.
 import _root_.sbt.io.IO as SbtIo
 
 import java.io.File
+import scala.concurrent.duration.*
 
 /** @author Kevin Lee
   * @since 2026-12-04
@@ -30,7 +33,7 @@ object GitHubApiSpec extends Properties {
     example("commitAndPush0 sends no request and returns None when there is no file", testCommitAndPushNoFile),
     example("commitAndPush0 passes forcePush to the update reference request", testCommitAndPushForcePush),
     example(
-      "commitAndPush0 returns RequestFailure(JsonParsingError) when GitHub rejects the tree as too large (#290)",
+      "commitAndPush0 returns GitHub's message when GitHub rejects the tree as too large (#290)",
       testCommitAndPushTreeTooLarge,
     ),
     /* #290: Build the tree incrementally { */
@@ -70,6 +73,68 @@ object GitHubApiSpec extends Properties {
     ),
     example("commitAndPush0 stops and returns the error when a tree batch fails", testCommitAndPushBatchFails),
     /* } #290: Build the tree incrementally */
+    /* #295: Skip unchanged files and retry failed requests { */
+    example(
+      "gitBlobSha returns the same SHA as `git hash-object`",
+      testGitBlobSha,
+    ),
+    example(
+      "commitAndPush0 uploads only new and changed files and reuses the SHA of unchanged files",
+      testSkipUnchangedFiles,
+    ),
+    example(
+      "commitAndPush0 uploads no file but still commits when nothing changed",
+      testNothingChanged,
+    ),
+    example(
+      "commitAndPush0 does not upload a renamed file",
+      testRenamedFile,
+    ),
+    example(
+      "commitAndPush0 does not reuse the SHA of a branch entry that is not a blob",
+      testNonBlobEntryIsNotReused,
+    ),
+    example(
+      "commitAndPush0 uploads the files that a truncated branch tree does not show",
+      testTruncatedBranchTree,
+    ),
+    example(
+      "commitAndPush0 uploads all files when it cannot get the branch tree",
+      testBranchTreeNotAvailable,
+    ),
+    example(
+      "commitAndPush0 retries each request when GitHub returns 502",
+      testRetryServerError,
+    ),
+    example(
+      "commitAndPush0 stops after 3 retries with a longer wait before each retry",
+      testRetryGivesUp,
+    ),
+    example(
+      "commitAndPush0 retries the tree request after a 422 (request timed out)",
+      testRetryTreeTimeout,
+    ),
+    example(
+      "commitAndPush0 does not retry a 422 for another reason",
+      testNoRetryForOther422,
+    ),
+    example(
+      "commitAndPush0 does not retry a 403",
+      testNoRetryForForbidden,
+    ),
+    example(
+      "commitAndPush0 keeps the error of a 422 that is not a JSON object",
+      testNoRetryFor422WithoutJson,
+    ),
+    example(
+      "doesBranchExist checks whether the branch exists",
+      testDoesBranchExist,
+    ),
+    example(
+      "doesBranchExist retries when GitHub returns 502",
+      testDoesBranchExistRetry,
+    ),
+    /* } #295: Skip unchanged files and retry failed requests */
   )
 
   implicit val canLog: CanLog = FakeGitHubServer.noOpCanLog
@@ -210,8 +275,8 @@ object GitHubApiSpec extends Properties {
       Result.all(
         List(
           result.matchPattern {
-            case Left(GitHubError.RequestFailure(GHError.JsonParsingError(message, _)))
-                 if message.contains("Sorry, your request timed out") =>
+            case Left(GitHubError.RequestFailure(GHError.UnprocessableEntityError(message, Nil)))
+                 if message === FakeGitHubServer.treeTooLargeMessage =>
           },
           FakeGitHubServer.commitRequests(state) ==== Right(List.empty[NewCommitRequest]),
           FakeGitHubServer.updateReferenceRequests(state) ==== Right(List.empty[UpdateReferenceRequest]),
@@ -485,7 +550,7 @@ object GitHubApiSpec extends Properties {
         List(
           failedResult
             .matchPattern {
-              case Left(GitHubError.RequestFailure(GHError.JsonParsingError(_, _))) =>
+              case Left(GitHubError.RequestFailure(GHError.UnprocessableEntityError(_, Nil))) =>
             }
             .log("With the default batch config, all 5 files go in one request which is too large."),
           result.map(_.map(_.`object`.sha)) ==== Right(FakeGitHubServer.commitSha(1).some),
@@ -507,11 +572,11 @@ object GitHubApiSpec extends Properties {
       Result.all(
         List(
           result.matchPattern {
-            case Left(GitHubError.RequestFailure(GHError.JsonParsingError(message, _)))
-                 if message.contains("Sorry, your request timed out") =>
+            case Left(GitHubError.RequestFailure(GHError.UnprocessableEntityError(message, Nil)))
+                 if message === FakeGitHubServer.treeTooLargeMessage =>
           },
-          (FakeGitHubServer.treeRequests(state).map(_.length) ==== Right(1))
-            .log("It should stop after the first failure"),
+          (FakeGitHubServer.treeRequests(state).map(_.map(_.base_tree)) ==== Right(List.fill(4)(none[String])))
+            .log("It should send the first batch 4 times (3 retries) and no other batch"),
           FakeGitHubServer.commitRequests(state) ==== Right(List.empty[NewCommitRequest]),
           FakeGitHubServer.updateReferenceRequests(state) ==== Right(List.empty[UpdateReferenceRequest]),
         )
@@ -519,5 +584,340 @@ object GitHubApiSpec extends Properties {
     }
 
   /* } #290: Build the tree incrementally */
+
+  /* #295: Skip unchanged files and retry failed requests { */
+
+  private val serverErrorBody: Json = Json.obj("message" -> Json.fromString("Server Error"))
+
+  private def serverError(method: String, pathPart: String, times: Int): FakeGitHubServer.Failure =
+    FakeGitHubServer.Failure(method, pathPart, times, Status.BadGateway, serverErrorBody)
+
+  private def branchFile(path: String, content: Array[Byte]): FakeGitHubServer.BranchEntry =
+    FakeGitHubServer.BranchEntry.file(path, GitHubApi.gitBlobSha(content).blobSha)
+
+  private def shaEntries(treeRequests: List[NewTreeRequest]): List[(String, String)] =
+    treeRequests.flatMap(_.tree.collect { case t: TreeDataSha => (t.path, t.sha) }).sorted
+
+  private def inlineEntries(treeRequests: List[NewTreeRequest]): List[(String, String)] =
+    treeRequests.flatMap(_.tree.collect { case t: TreeDataBlob => (t.path, t.content) }).sorted
+
+  private val published: Either[GitHubError, Option[String]] = Right(FakeGitHubServer.commitSha(1).some)
+
+  private def publishedSha(result: Either[GitHubError, Option[GitRef]]): Either[GitHubError, Option[String]] =
+    result.map(_.map(_.`object`.sha))
+
+  /* The expected values are from `git hash-object`. */
+  def testGitBlobSha: Result =
+    Result.all(
+      List(
+        GitHubApi.gitBlobSha(Array.empty[Byte]) ==== Data.BlobSha("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"),
+        GitHubApi.gitBlobSha("hello\n".getBytes("UTF-8")) ====
+          Data.BlobSha("ce013625030ba8dba906f756967f9e9ca394464a"),
+        GitHubApi.gitBlobSha("안녕\n".getBytes("UTF-8")) ==== Data.BlobSha("f11e853aef637e047f1436e6143f83310b3e7540"),
+        GitHubApi.gitBlobSha(binaryContent) ==== Data.BlobSha("6164d9f90821c3bf1dd2b0ccc10d92277d28ddfb"),
+      )
+    )
+
+  def testSkipUnchangedFiles: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      val newBinary = Array[Byte](9, 8, 7)
+      writeFiles(
+        baseDir,
+        List(
+          "index.html"        -> smallTextContent,
+          "about.html"        -> "new about".getBytes("UTF-8"),
+          "images/logo.png"   -> binaryContent,
+          "images/banner.png" -> newBinary,
+        ),
+      )
+      val config    = FakeGitHubServer
+        .Config
+        .default
+        .copy(branchEntries =
+          List(
+            branchFile("index.html", smallTextContent),
+            branchFile("about.html", "old about".getBytes("UTF-8")),
+            branchFile("images/logo.png", binaryContent),
+            branchFile("images/banner.png", Array[Byte](1)),
+            branchFile("deleted.html", "deleted".getBytes("UTF-8")),
+          )
+        )
+
+      val (result, state) = runCommitAndPush(config, baseDir, forcePush = false)
+      val treeRequests    = FakeGitHubServer.treeRequests(state)
+
+      Result.all(
+        List(
+          publishedSha(result) ==== published,
+          (FakeGitHubServer.blobRequestCount(state) ==== 1).log("It should upload only images/banner.png"),
+          treeRequests.map(shaEntries) ==== Right(
+            List(
+              "images/banner.png" -> FakeGitHubServer.blobSha(1),
+              "images/logo.png"   -> GitHubApi.gitBlobSha(binaryContent).blobSha,
+              "index.html"        -> GitHubApi.gitBlobSha(smallTextContent).blobSha,
+            )
+          ),
+          treeRequests.map(inlineEntries) ==== Right(List("about.html" -> "new about")),
+          (treeRequests.map(_.map(_.base_tree)) ==== Right(List(none[String])))
+            .log("Without base_tree, GitHub removes deleted.html from the branch"),
+        )
+      )
+    }
+
+  def testNothingChanged: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(baseDir, List("index.html" -> smallTextContent, "images/logo.png" -> binaryContent))
+      val config          = FakeGitHubServer
+        .Config
+        .default
+        .copy(branchEntries =
+          List(branchFile("index.html", smallTextContent), branchFile("images/logo.png", binaryContent))
+        )
+      val (result, state) = runCommitAndPush(config, baseDir, forcePush = false)
+      Result.all(
+        List(
+          publishedSha(result) ==== published,
+          FakeGitHubServer.blobRequestCount(state) ==== 0,
+          FakeGitHubServer.treeRequests(state).map(inlineEntries) ==== Right(List.empty[(String, String)]),
+          FakeGitHubServer.treeRequests(state).map(treeEntryPaths(_).sorted) ====
+            Right(List("images/logo.png", "index.html")),
+        )
+      )
+    }
+
+  def testRenamedFile: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(baseDir, List("images/new-name.png" -> binaryContent))
+      val config          =
+        FakeGitHubServer.Config.default.copy(branchEntries = List(branchFile("images/old-name.png", binaryContent)))
+      val (result, state) = runCommitAndPush(config, baseDir, forcePush = false)
+      Result.all(
+        List(
+          publishedSha(result) ==== published,
+          FakeGitHubServer.blobRequestCount(state) ==== 0,
+          FakeGitHubServer.treeRequests(state).map(shaEntries) ====
+            Right(List("images/new-name.png" -> GitHubApi.gitBlobSha(binaryContent).blobSha)),
+        )
+      )
+    }
+
+  def testNonBlobEntryIsNotReused: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(baseDir, List("images/logo.png" -> binaryContent))
+      val config          = FakeGitHubServer
+        .Config
+        .default
+        .copy(branchEntries =
+          List(
+            FakeGitHubServer.BranchEntry("images", "040000", "tree", GitHubApi.gitBlobSha(binaryContent).blobSha)
+          )
+        )
+      val (result, state) = runCommitAndPush(config, baseDir, forcePush = false)
+      Result.all(List(publishedSha(result) ==== published, FakeGitHubServer.blobRequestCount(state) ==== 1))
+    }
+
+  def testTruncatedBranchTree: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(baseDir, List("a.png" -> binaryContent, "b.png" -> Array[Byte](5)))
+      val config          = FakeGitHubServer
+        .Config
+        .default
+        .copy(branchEntries = List(branchFile("a.png", binaryContent)), isBranchTreeTruncated = true)
+      val (result, state) = runCommitAndPush(config, baseDir, forcePush = false)
+      Result.all(
+        List(
+          publishedSha(result) ==== published,
+          FakeGitHubServer.blobRequestCount(state) ==== 1,
+          FakeGitHubServer.treeRequests(state).map(treeEntryPaths(_).sorted) ==== Right(List("a.png", "b.png")),
+        )
+      )
+    }
+
+  /* GitHub has no tree for the empty commit that gitHubPagesCreateGitHubPagesBranchIfNotExist makes. */
+  def testBranchTreeNotAvailable: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(baseDir, List("index.html" -> smallTextContent, "images/logo.png" -> binaryContent))
+      val config          = FakeGitHubServer
+        .Config
+        .default
+        .copy(failures =
+          List(
+            FakeGitHubServer.Failure(
+              "GET",
+              "/git/trees/",
+              Int.MaxValue,
+              Status.NotFound,
+              Json.obj("message" -> Json.fromString("Not Found")),
+            )
+          )
+        )
+      val (result, state) = runCommitAndPush(config, baseDir, forcePush = false)
+      Result.all(
+        List(
+          publishedSha(result) ==== published,
+          FakeGitHubServer.requestsTo(state, "GET", "/git/trees/").length ==== 1,
+          FakeGitHubServer.blobRequestCount(state) ==== 1,
+          FakeGitHubServer.treeRequests(state).map(treeEntryPaths(_).sorted) ====
+            Right(List("images/logo.png", "index.html")),
+        )
+      )
+    }
+
+  private val everyRequest: List[(String, String)] = List(
+    "GET"   -> "/git/refs/heads/",
+    "GET"   -> "/git/trees/",
+    "POST"  -> "/git/blobs",
+    "POST"  -> "/git/trees",
+    "POST"  -> "/git/commits",
+    "PATCH" -> "/git/refs/heads/",
+  )
+
+  def testRetryServerError: Result =
+    Result.all(
+      everyRequest.map {
+        case (method, pathPart) =>
+          SbtIo.withTemporaryDirectory { baseDir =>
+            writeFiles(baseDir, List("images/logo.png" -> binaryContent))
+            val config          =
+              FakeGitHubServer.Config.default.copy(failures = List(serverError(method, pathPart, 2)))
+            val (result, state) = runCommitAndPush(config, baseDir, forcePush = false)
+            Result
+              .all(
+                List(
+                  publishedSha(result) ==== published,
+                  FakeGitHubServer.requestsTo(state, method, pathPart).length ==== 3,
+                )
+              )
+              .log(s"$method $pathPart")
+          }
+      }
+    )
+
+  def testRetryGivesUp: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(baseDir, List("images/logo.png" -> binaryContent))
+      val config          =
+        FakeGitHubServer.Config.default.copy(failures = List(serverError("POST", "/git/blobs", Int.MaxValue)))
+      val (result, state) = runCommitAndPush(config, baseDir, forcePush = false)
+      val times           = FakeGitHubServer.requestsTo(state, "POST", "/git/blobs").map(_.at)
+      Result.all(
+        List(
+          result.matchPattern {
+            case Left(GitHubError.RequestFailure(GHError.UnhandledResponseError(message, _)))
+                 if message.contains("502") =>
+          },
+          (times.drop(1).zip(times).map { case (next, previous) => next - previous } ====
+            Vector(2.seconds, 4.seconds, 8.seconds)).log("The wait before each retry"),
+          FakeGitHubServer.updateReferenceRequests(state) ==== Right(List.empty[UpdateReferenceRequest]),
+        )
+      )
+    }
+
+  def testRetryTreeTimeout: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(baseDir, List("index.html" -> smallTextContent))
+      val config          = FakeGitHubServer
+        .Config
+        .default
+        .copy(failures =
+          List(
+            FakeGitHubServer.Failure(
+              "POST",
+              "/git/trees",
+              1,
+              Status.UnprocessableContent,
+              FakeGitHubServer.treeTooLargeResponseBody,
+            )
+          )
+        )
+      val (result, state) = runCommitAndPush(config, baseDir, forcePush = false)
+      Result.all(
+        List(
+          publishedSha(result) ==== published,
+          FakeGitHubServer.requestsTo(state, "POST", "/git/trees").length ==== 2,
+        )
+      )
+    }
+
+  private def noRetry(status: Status, body: Json)(isExpected: PartialFunction[GHError, Unit]): Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(baseDir, List("index.html" -> smallTextContent))
+      val config          = FakeGitHubServer
+        .Config
+        .default
+        .copy(failures = List(FakeGitHubServer.Failure("POST", "/git/trees", Int.MaxValue, status, body)))
+      val (result, state) = runCommitAndPush(config, baseDir, forcePush = false)
+      Result.all(
+        List(
+          Result
+            .assert(result match {
+              case Left(GitHubError.RequestFailure(err)) => isExpected.isDefinedAt(err)
+              case Left(_) | Right(_) => false
+            })
+            .log(s"result: $result"),
+          FakeGitHubServer.requestsTo(state, "POST", "/git/trees").length ==== 1,
+        )
+      )
+    }
+
+  def testNoRetryForOther422: Result =
+    noRetry(
+      Status.UnprocessableContent,
+      Json.obj(
+        "message" -> Json.fromString("Validation Failed"),
+        "errors"  -> Json.arr(
+          Json.obj(
+            "resource" -> Json.fromString("Tree"),
+            "field"    -> Json.fromString("sha"),
+            "code"     -> Json.fromString("invalid"),
+          )
+        ),
+      ),
+    ) { case GHError.UnprocessableEntityError("Validation Failed", _ :: Nil) => }
+
+  def testNoRetryForForbidden: Result =
+    noRetry(
+      Status.Forbidden,
+      Json
+        .obj("message" -> Json.fromString("No access"), "documentation_url" -> Json.fromString("https://example.com")),
+    ) { case GHError.ForbiddenError("No access", _) => }
+
+  def testNoRetryFor422WithoutJson: Result =
+    noRetry(Status.UnprocessableContent, Json.fromString("not an object")) {
+      case GHError.JsonParsingError(message, _) if message.contains("not an object") =>
+    }
+
+  private def runDoesBranchExist(config: FakeGitHubServer.Config, branch: String): (Boolean, State) =
+    TestControl
+      .executeEmbed(
+        for {
+          state      <- Ref.of[IO, State](State.empty)
+          exists     <- GitHubApi.doesBranchExist[IO](
+                          FakeGitHubServer.client(config, state),
+                          Data.GitHubRepoWithAuth(
+                            Data.GitHubRepo(Data.GitHubRepo.Org(config.org), Data.GitHubRepo.Repo(config.repo)),
+                            Data.GitHubRepoWithAuth.AccessToken("test-token").some,
+                          ),
+                          Data.Branch(branch),
+                        )
+          finalState <- state.get
+        } yield (exists, finalState)
+      )
+      .unsafeRunSync()
+
+  def testDoesBranchExist: Result = {
+    val config           = FakeGitHubServer.Config.default
+    val (exists, _)      = runDoesBranchExist(config, config.branch)
+    val (missing, state) = runDoesBranchExist(config, "no-such-branch")
+    Result.all(List(exists ==== true, missing ==== false, state.requests.length ==== 1))
+  }
+
+  def testDoesBranchExistRetry: Result = {
+    val config          = FakeGitHubServer.Config.default.copy(failures = List(serverError("GET", "/branches/", 1)))
+    val (exists, state) = runDoesBranchExist(config, config.branch)
+    Result.all(List(exists ==== true, state.requests.length ==== 2))
+  }
+
+  /* } #295: Skip unchanged files and retry failed requests */
 
 }

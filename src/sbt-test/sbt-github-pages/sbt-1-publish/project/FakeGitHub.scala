@@ -4,8 +4,9 @@ import java.io.File
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 /** A fake GitHub API server for the scripted tests. It runs `publishToGitHubPages` end to end
   * without github.com. It records every request so the test can check what the plugin sent.
@@ -22,6 +23,9 @@ object FakeGitHub {
 
   private val requests = new ConcurrentLinkedQueue[Recorded]()
   private val counter  = new AtomicInteger(0)
+
+  /* The files of the GitHub Pages branch before publishing: (path, blob SHA) */
+  private val branchFiles = new AtomicReference[List[(String, String)]](List.empty[(String, String)])
 
   lazy val server: HttpServer = {
     val s = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
@@ -40,6 +44,26 @@ object FakeGitHub {
   def reset(): Unit = requests.clear()
 
   def stop(): Unit = server.stop(0)
+
+  private def gitBlobSha(content: Array[Byte]): String = {
+    val sha1 = MessageDigest.getInstance("SHA-1")
+    sha1.update(s"blob ${content.length}\u0000".getBytes(StandardCharsets.UTF_8))
+    sha1.digest(content).map(b => "%02x".format(b)).mkString
+  }
+
+  private def siteFiles(siteDir: File): List[(String, String)] =
+    sitePaths(siteDir).toList.sorted.map { path =>
+      path -> gitBlobSha(Files.readAllBytes(siteDir.toPath.resolve(path)))
+    }
+
+  /** Makes the GitHub Pages branch have the same files as the site. */
+  def setBranchFilesFromSite(siteDir: File): Unit = branchFiles.set(siteFiles(siteDir))
+
+  private def branchTreeJson: String =
+    branchFiles
+      .get()
+      .map { case (path, sha) => s"""{"path":"$path","mode":"100644","type":"blob","sha":"$sha","url":"$someUrl"}""" }
+      .mkString(s"""{"sha":"$headSha","url":"$someUrl","tree":[""", ",", """],"truncated":false}""")
 
   def recorded: List[Recorded] = requests.toArray(new Array[Recorded](0)).toList
 
@@ -61,6 +85,8 @@ object FakeGitHub {
         (200, None, s"""{"name":"gh-pages","commit":{"sha":"$headSha","url":"$someUrl"}}""")
       else if (method == "GET" && path.endsWith("/git/refs/heads/gh-pages"))
         (200, None, refJson("gh-pages", headSha))
+      else if (method == "GET" && path.endsWith(s"/git/trees/$headSha"))
+        (200, None, branchTreeJson)
       else if (method == "POST" && path.endsWith("/git/blobs")) {
         val sha = s"blob-sha-$n"
         (201, Some(sha), s"""{"sha":"$sha","url":"$someUrl"}""")
@@ -127,6 +153,31 @@ object FakeGitHub {
     finally stream.close()
   }
 
+  /** Checks one `publishToGitHubPages` run when the branch already has all the files of the site. */
+  def checkNothingUploaded(siteDir: File): List[String] = {
+    val blobRequestCount = recorded.count(r => r.method == "POST" && r.path.endsWith("/git/blobs"))
+    val sentFiles        = recorded
+      .filter(r => r.method == "POST" && r.path.endsWith("/git/trees"))
+      .flatMap(r =>
+        parseJson(r.body)
+          .hcursor
+          .downField("tree")
+          .as[List[io.circe.Json]]
+          .fold(err => sys.error(err.toString), identity)
+      )
+      .map { entry =>
+        val cursor = entry.hcursor
+        cursor.downField("path").as[String].getOrElse("") -> cursor.downField("sha").as[String].getOrElse("no sha")
+      }
+    List(
+      if (blobRequestCount != 0) Some(s"Expected no blob upload but got $blobRequestCount") else None,
+      if (sentFiles.sorted != siteFiles(siteDir).sorted)
+        Some(s"The tree must have the SHA of every file ${siteFiles(siteDir)} but got $sentFiles")
+      else None,
+      if (headUpdateCount != 1) Some(s"Expected 1 update of the branch head but got $headUpdateCount") else None,
+    ).flatten
+  }
+
   /** Checks the requests of one `publishToGitHubPages` run and returns the failures. */
   def checkPublish(
     siteDir: File,
@@ -170,7 +221,7 @@ object FakeGitHub {
     val notFound = recorded
       .filterNot(r =>
         r.path.endsWith("/branches/gh-pages") || r.path.endsWith("/git/refs/heads/gh-pages") ||
-          r.path.endsWith("/git/blobs") || r.path.endsWith("/git/trees") || r.path.endsWith("/git/commits")
+          r.path.endsWith(s"/git/trees/$headSha") || r.path.endsWith("/git/blobs") || r.path.endsWith("/git/trees") || r.path.endsWith("/git/commits")
       )
       .map(r => s"Unexpected request: ${r.method} ${r.path}")
 

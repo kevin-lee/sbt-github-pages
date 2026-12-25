@@ -88,6 +88,9 @@ object Data {
 
   final case class CommitSha(commitSha: String) extends AnyVal
 
+  /** The SHA of a Git blob, which Git computes from the content of a file. */
+  final case class BlobSha(blobSha: String) extends AnyVal
+
   final case class TreeResultSha(treeResultSha: String) extends AnyVal
   object TreeResultSha {
     def fromTreeResult(treeResult: TreeResult): TreeResultSha =
