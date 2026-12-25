@@ -5,7 +5,7 @@ import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.security.MessageDigest
-import java.util.Locale
+import java.util.{Base64, Locale}
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
@@ -342,6 +342,62 @@ object FakeGitHub {
       (sent.diff(sent.distinct).sorted, "Sent more than once"),
     ).collect { case (paths, message) if paths.nonEmpty => s"$message: ${paths.mkString(", ")}" }
   }
+
+  /** The SHA in the response and the decoded content of each blob upload */
+  private def uploadedBlobs: Map[String, List[Byte]] =
+    recorded
+      .filter(r => r.method == "POST" && r.path.endsWith("/git/blobs"))
+      .map { r =>
+        val content =
+          parseJson(r.body).hcursor.downField("content").as[String].fold(err => sys.error(err.toString), identity)
+        r.responseSha.getOrElse("") -> Base64.getDecoder.decode(content).toList
+      }
+      .toMap
+
+  /** Checks that each published file has the same bytes as the file of the site.
+    *
+    * @param expectedUploads the only files that the plugin must upload as blobs. It must send the other files as text,
+    *                        or as the SHA of a file that the branch has already.
+    */
+  def checkPublishedBytes(siteDir: File, expectedUploads: Set[String]): List[String] = {
+    val blobs   = uploadedBlobs
+    val entries = recorded
+      .filter(r => r.method == "POST" && r.path.endsWith("/git/trees"))
+      .flatMap(r =>
+        parseJson(r.body)
+          .hcursor
+          .downField("tree")
+          .as[List[io.circe.Json]]
+          .fold(err => sys.error(err.toString), identity)
+      )
+      .map { entry =>
+        val cursor = entry.hcursor
+        val path   = cursor.downField("path").as[String].fold(err => sys.error(err.toString), identity)
+        (path, cursor.downField("content").as[String].toOption, cursor.downField("sha").as[String].toOption)
+      }
+
+    val byteFailures = entries.flatMap {
+      case (path, content, sha) =>
+        val expected = Files.readAllBytes(siteDir.toPath.resolve(path))
+        val actual   = content.map(_.getBytes(StandardCharsets.UTF_8).toList).orElse(sha.flatMap(blobs.get))
+        actual match {
+          case Some(bytes) if bytes == expected.toList => None
+          case Some(bytes) =>
+            Some(s"$path: expected the bytes ${hex(expected.toList)} but got ${hex(bytes)}")
+          case None if sha == Some(gitBlobSha(expected)) => None
+          case None => Some(s"$path: expected the content or the SHA of the file but got the SHA $sha")
+        }
+    }
+
+    val uploads        = entries.collect { case (path, _, Some(sha)) if blobs.contains(sha) => path }
+    val uploadFailures =
+      if (uploads.sorted == expectedUploads.toList.sorted) List.empty[String]
+      else List(s"Expected blob uploads of ${expectedUploads.toList.sorted} but got ${uploads.sorted}")
+
+    checkPublishedPaths(sitePaths(siteDir)) ++ byteFailures ++ uploadFailures
+  }
+
+  private def hex(bytes: List[Byte]): String = bytes.map(b => "%02x".format(b)).mkString(" ")
 
   /** Checks one `publishToGitHubPages` run that must fail before it changes anything on GitHub.
     *

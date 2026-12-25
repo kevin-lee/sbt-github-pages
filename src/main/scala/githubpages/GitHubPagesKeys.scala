@@ -79,7 +79,7 @@ trait GitHubPagesKeys extends GitHubPagesKeysCompat {
 
   lazy val gitHubPagesAcceptedTextExtensions: SettingKey[Set[String]] =
     settingKey[Set[String]](
-      s"Accepted text files to create UTF-8 encoded String based blob. If the file's extension is not one of these, Base64 encoded blob is created. (default: ${GitHubApi.defaultTextExtensions.mkString("[", ",", "]")})"
+      s"Accepted text files to create UTF-8 encoded String based blob. If the file's extension is not one of these or its content is not valid UTF-8, Base64 encoded blob is created. (default: ${GitHubApi.defaultTextExtensions.mkString("[", ",", "]")})"
     )
 
   lazy val gitHubPagesAcceptedTextMaxLength: SettingKey[Int] =
