@@ -13,9 +13,9 @@ $ exec git commit -m "Add tracked.txt"
 $ exec git init --bare --template= origin.git
 $ exec git remote add origin ./origin.git
 
-# Guard: from here every `git commit` in the test repository fails, so that no step can run the real `gh auth setup-git`,
-# which changes ~/.gitconfig of the machine. gitHubPagesCreateGitHubPagesBranchIfNotExist runs `git rm -rf .` and
-# `git commit` before `gh`. Do not commit guard-hooks to the test repository, or `git rm` deletes the hook before the commit.
+# Guard: from here every `git commit` in the test repository fails. gitHubPagesCreateGitHubPagesBranchIfNotExist must
+# create its commit without `git commit`, which uses the index and the current branch of the user.
+# The task does not run `gh` here, because Git asks `gh` for a login only when the remote needs one.
 $ exec chmod +x guard-hooks/pre-commit
 $ exec git config core.hooksPath guard-hooks
 -$ exec git commit --allow-empty -m "The guard must stop this commit"
@@ -23,11 +23,21 @@ $ exists guard-hook-ran
 $ delete guard-hook-ran
 
 # origin has no gh-pages branch
+$ exec git push origin HEAD:refs/heads/main
 > checkBranchDoesNotExist
 
-# origin has the gh-pages branch
-$ exec git push origin HEAD:refs/heads/gh-pages
+# Create the gh-pages branch when there are uncommitted changes, and keep the changes.
+# The log level `error` hides the info messages, but the task must still run its commands.
+$ copy-file build.sbt tracked.txt
+$ touch staged.txt
+$ exec git add -f staged.txt
+> rememberRepository
+> error
+> gitHubPagesCreateGitHubPagesBranchIfNotExist
+> info
+$ absent guard-hook-ran
 > checkBranchExists
+> checkOnlyGhPagesAdded
 
 # The current branch comes from GITHUB_HEAD_REF, GITHUB_REF_NAME or Git
 > checkCurrentBranch

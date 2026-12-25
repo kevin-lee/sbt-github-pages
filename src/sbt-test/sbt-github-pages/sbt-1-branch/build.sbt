@@ -3,6 +3,7 @@ lazy val checkBranchExists        = taskKey[Unit]("Check that gitHubPagesBranchE
 lazy val checkCurrentBranch       = taskKey[Unit]("Check the result of gitHubPagesGetCurrentBranch")
 lazy val rememberRepository       = taskKey[Unit]("Save the state of the test repository and origin")
 lazy val checkRepositoryUnchanged = taskKey[Unit]("Check that the state is the same as the one saved by rememberRepository")
+lazy val checkOnlyGhPagesAdded    = taskKey[Unit]("Check that the state differs from the saved one only in gh-pages refs")
 
 def failIfDifferent[A](name: String, actual: A, expected: A): Unit =
   if (actual != expected) sys.error(s"$name: expected [$expected] but got [$actual]")
@@ -10,7 +11,7 @@ def failIfDifferent[A](name: String, actual: A, expected: A): Unit =
 def git(repository: File, args: String*): String =
   scala.sys.process.Process("git" +: args, repository).!!.trim
 
-/** The current branch, the commit of HEAD, the files, the user and all the branches of the test repository and origin */
+/** The current branch, the commit of HEAD, the files, the Git configuration and all the branches of the test repository and origin */
 def repositoryState(repository: File): String =
   List(
     List("rev-parse", "--abbrev-ref", "HEAD"),
@@ -18,11 +19,11 @@ def repositoryState(repository: File): String =
     List("ls-files", "--stage"),
     /* The files that are different from the commit of HEAD. The files that Git does not track are not in this list. */
     List("status", "--porcelain", "--untracked-files=no"),
-    List("config", "--local", "user.name"),
-    List("config", "--local", "user.email"),
+    List("diff"),
+    List("config", "--local", "--list"),
     List("for-each-ref"),
     List("ls-remote", "origin"),
-  ).map(args => s"git ${args.mkString(" ")}: ${git(repository, args: _*)}").mkString("\n")
+  ).map(args => s"git ${args.mkString(" ")}:\n${git(repository, args: _*)}").mkString("\n")
 
 lazy val root = (project in file("."))
   .enablePlugins(GitHubPagesPlugin)
@@ -31,6 +32,7 @@ lazy val root = (project in file("."))
     gitHubPagesOrgName       := "test-org",
     gitHubPagesRepoName      := "test-repo",
     gitHubPagesSiteDir       := baseDirectory.value / "site",
+    gitHubPagesUseGithubTokenForGitHubPagesBranchCreation := false,
     checkBranchDoesNotExist  :=
       failIfDifferent("gitHubPagesBranchExists without gh-pages in origin", gitHubPagesBranchExists.value, false),
     checkBranchExists        :=
@@ -52,4 +54,12 @@ lazy val root = (project in file("."))
         repositoryState(baseDirectory.value),
         IO.read(target.value / "repository-state.txt"),
       ),
+    checkOnlyGhPagesAdded    := {
+      val withoutGhPages = repositoryState(baseDirectory.value).linesIterator.filterNot(_.endsWith("/gh-pages")).mkString("\n")
+      failIfDifferent(
+        "The state of the test repository without gh-pages",
+        withoutGhPages,
+        IO.read(target.value / "repository-state.txt").linesIterator.mkString("\n"),
+      )
+    },
   )

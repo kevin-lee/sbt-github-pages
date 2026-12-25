@@ -5,19 +5,19 @@ import githubpages.github.Data
 
 /** Creates the GitHub Pages branch with one empty commit and pushes it to `origin`.
   *
+  * It makes the commit without a checkout. So it does not change the files, the index, the current branch,
+  * the local branches or the Git configuration of the user, also when a command fails.
+  *
   * @author Kevin Lee
   * @since 2026-12-26
   */
 private[githubpages] object GitHubPagesBranchCreator {
 
-  /** @param message the log message before the command runs. It is not always the same text as the command. */
-  final private case class Step(message: String, command: List[String])
-
   /** It does not catch the exception that `runCommand` throws when a command fails.
     *
-    * @param runCommand runs a command and returns its output
-    * @param log its parameter is by-name, as the one of `sbt.util.Logger.info`,
-    *            so a command runs only when `log` evaluates the message, which is the output of the command.
+    * @param runCommand runs a command and returns its output. It does not have to close the standard input of the command.
+    * @param log its parameter is by-name, as the one of `sbt.util.Logger.info`. `log` may not evaluate the message,
+    *            for example with `sbt -error`, so no command must run inside the message.
     * @return the error message if the `GITHUB_TOKEN` is required but it is not set. Then no command runs.
     */
   def create(
@@ -27,7 +27,6 @@ private[githubpages] object GitHubPagesBranchCreator {
     useGitHubToken: Boolean,
     gitHubRepo: Data.GitHubRepo,
     gitHubPagesBranch: Data.GitHubPagesBranch,
-    currentBranch: Data.Branch,
   ): Either[String, Unit] = {
     val orgName       = gitHubRepo.org.org
     val repoName      = gitHubRepo.repo.repo
@@ -48,12 +47,17 @@ private[githubpages] object GitHubPagesBranchCreator {
 
     checkGitHubToken(env, useGitHubToken).map { tokenMessage =>
       log(tokenMessage)
-      log(s">> Current branch=${currentBranch.branch}")
 
-      steps(ghPagesBranch, currentBranch.branch).foreach { step =>
-        log(step.message)
-        log(runCommand(step.command))
+      val runAndLog = (command: List[String]) => {
+        log(s">> Running: ${command.mkString(" ")}")
+        val output = runCommand(command)
+        log(output)
+        output.trim
       }
+
+      val emptyTree = runAndLog(makeEmptyTree)
+      val commit    = runAndLog(commitTree(emptyTree, s"Add $ghPagesBranch branch"))
+      runAndLog(push(commit, ghPagesBranch))
 
       log(
         s""">> ---------------------------------------------------------------
@@ -91,30 +95,42 @@ private[githubpages] object GitHubPagesBranchCreator {
         .asRight[String]
     }
 
-  private def steps(ghPagesBranch: String, currentBranch: String): List[Step] = {
-    val checkoutCurrentBranch = List("git", "checkout", currentBranch)
-    List(
-      Step(
-        """>> Running: git config user.name "github-actions[bot]"""",
-        List("git", "config", "user.name", "github-actions[bot]")
-      ),
-      Step(
-        """>> Running: git config user.email "github-actions[bot]@users.noreply.github.com"""",
-        List("git", "config", "user.email", "github-actions[bot]@users.noreply.github.com")
-      ),
-      runningStep(List("git", "checkout", "--orphan", ghPagesBranch)),
-      runningStep(List("git", "rm", "-rf", ".")),
-      runningStep(List("git", "commit", "--allow-empty", "-m", s"Add $ghPagesBranch branch")),
-      runningStep(List("gh", "auth", "setup-git")),
-      runningStep(List("git", "push", "origin", ghPagesBranch)),
-      Step(
-        s">> Running: `${checkoutCurrentBranch.mkString(" ")}` to switched back to $currentBranch",
-        checkoutCurrentBranch
-      ),
-    )
-  }
+  /** An empty file makes an empty tree. `git mktree` can also make one, but it reads the standard input,
+    * and `scala.sys.process` of Scala 3 leaves the standard input open, so the command never ends on sbt 2.
+    */
+  private val makeEmptyTree: List[String] = List("git", "hash-object", "-t", "tree", "-w", "/dev/null")
 
-  private def runningStep(command: List[String]): Step =
-    Step(s">> Running: ${command.mkString(" ")}", command)
+  /** The user name and the email are only for this command, so Git does not save them. */
+  private def commitTree(tree: String, message: String): List[String] =
+    List(
+      "git",
+      "-c",
+      "user.name=github-actions[bot]",
+      "-c",
+      "user.email=github-actions[bot]@users.noreply.github.com",
+      "commit-tree",
+      tree,
+      "-m",
+      message,
+    )
+
+  /** Git gets the login from `gh` only for this command. `gh auth setup-git` would change the global Git configuration.
+    *
+    *   - `credential.interactive=false`: Git fails when there is no login, and does not ask the user for one.
+    *   - `credential.helper=`: Git ignores the credential helpers in the configuration of the user.
+    */
+  private def push(commit: String, ghPagesBranch: String): List[String] =
+    List(
+      "git",
+      "-c",
+      "credential.interactive=false",
+      "-c",
+      "credential.helper=",
+      "-c",
+      "credential.helper=!gh auth git-credential",
+      "push",
+      "origin",
+      s"$commit:refs/heads/$ghPagesBranch",
+    )
 
 }
