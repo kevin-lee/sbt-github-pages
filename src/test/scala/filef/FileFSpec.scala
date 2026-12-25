@@ -10,6 +10,7 @@ import _root_.sbt.io.IO as SbtIo
 
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 
 /** @author Kevin Lee
   * @since 2026-07-10
@@ -25,6 +26,26 @@ object FileFSpec extends Properties {
     example("FileF.getAllDirsRecursively returns the root dir and every sub dir", testGetAllDirsRecursively),
     example("FileF.getAllDirsRecursively honours the given dirFilter", testGetAllDirsRecursivelyWithFilter),
     property("FileF.readBytesFromFile reads back exactly the bytes written", testReadBytesFromFile),
+    /* #303: Check the edge cases { */
+    example(
+      "FileF.getAllDirsRecursively returns each dir only once when a symbolic link points to a parent dir",
+      testGetAllDirsRecursivelyWithLinkToParent,
+    ),
+    example(
+      "FileF.getAllDirsRecursively fails with Unknown when the dirFilter raises an exception",
+      testGetAllDirsRecursivelyFilterFails,
+    ),
+    example(
+      "FileF.getAllDirsRecursively returns no dir when the root dir does not exist",
+      testGetAllDirsRecursivelyNoRootDir,
+    ),
+    example(
+      "FileF.relativePathOf returns the path without the first / when the baseDir is /",
+      testRelativePathOfFileSystemRoot,
+    ),
+    example("FileF.readBytesFromFile fails with FileNotFound when the file does not exist", testReadMissingFile),
+    example("FileF.readBytesFromFile returns no bytes for an empty file", testReadEmptyFile),
+    /* } #303: Check the edge cases */
   )
 
   private def canonicalPaths(files: Vector[File]): Set[String] = files.map(_.getCanonicalPath).toSet
@@ -145,5 +166,57 @@ object FileFSpec extends Properties {
           Result.failure.log(s"Expected the bytes but got ${FileError.render(fileError)}")
       }
     }
+
+  /* #303: Check the edge cases { */
+
+  def testGetAllDirsRecursivelyWithLinkToParent: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val subDir = new File(dir, "sub")
+      SbtIo.createDirectory(subDir)
+      val _      = Files.createSymbolicLink(new File(subDir, "link-to-parent").toPath, dir.toPath)
+
+      FileF.getAllDirsRecursively[IO](dir, _ => true).unsafeRunSync() ==== Right(Vector(dir, subDir))
+    }
+
+  def testGetAllDirsRecursivelyFilterFails: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      FileF.getAllDirsRecursively[IO](dir, _ => sys.error("The filter failed")).unsafeRunSync().matchPattern {
+        case Left(FileError.Unknown(err)) if err.getMessage.contains("The filter failed") =>
+      }
+    }
+
+  def testGetAllDirsRecursivelyNoRootDir: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      FileF.getAllDirsRecursively[IO](new File(dir, "no-such-dir"), _ => true).unsafeRunSync() ====
+        Right(Vector.empty[File])
+    }
+
+  def testRelativePathOfFileSystemRoot: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val file = new File(dir, "some-file.txt")
+      SbtIo.write(file, "content")
+
+      FileF.relativePathOf[IO](new File("/"), file).unsafeRunSync() ====
+        Right(file.getCanonicalPath.stripPrefix("/"))
+    }
+
+  def testReadMissingFile: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      FileF
+        .readBytesFromFile[IO](new File(dir, "no-such-file.txt"), FileF.BufferSize(8))
+        .unsafeRunSync()
+        .matchPattern { case Left(FileError.FileNotFound(_)) => }
+    }
+
+  def testReadEmptyFile: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val file = new File(dir, "empty.txt")
+      SbtIo.touch(file)
+
+      FileF.readBytesFromFile[IO](file, FileF.BufferSize(8)).unsafeRunSync().map(_.toList) ====
+        Right(List.empty[Byte])
+    }
+
+  /* } #303: Check the edge cases */
 
 }
