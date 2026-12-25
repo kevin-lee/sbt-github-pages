@@ -6,17 +6,20 @@ import cats.effect.unsafe.implicits.global
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import effectie.instances.ce3.fx.ioFx
+import filef.FileError
 import github4s.{GHError, GithubConfig}
 import github4s.domain.{Ref as GitRef, *}
 import githubpages.github.FakeGitHubServer.{LogEntry, State}
 import hedgehog.*
 import hedgehog.runner.*
 import io.circe.Json
+import io.circe.parser.parse
 import loggerf.Level
 import loggerf.logger.CanLog
 import org.http4s.circe.*
-import org.http4s.{Response, Status}
+import org.http4s.{Response, Status, Uri}
 import org.http4s.ember.core.EmberException
+import org.typelevel.ci.CIString
 // `import hedgehog.*` brings `hedgehog.sbt` into scope, which shadows the root `sbt` package.
 import _root_.sbt.io.IO as SbtIo
 
@@ -197,6 +200,28 @@ object GitHubApiSpec extends Properties {
       testLogTreeBatchFailure
     ),
     /* } #296: Log the progress */
+    /* #303: Check the details of the requests { */
+    example("commitAndPush0 sends the access token with every request", testAccessTokenOfEveryRequest),
+    example("commitAndPush0 sends the user agent sbt-github-pages with every request", testUserAgentOfEveryRequest),
+    example("doesBranchExist sends the access token", testDoesBranchExistAccessToken),
+    example("commitAndPush uses the base URL and the headers of the GitHubApiConfig", testCommitAndPushGitHubApiConfig),
+    example("commitAndPush0 sends the bytes of a file as a base64 blob", testBlobRequestBody),
+    example("commitAndPush0 adds each file to the tree as a normal file", testTreeEntryModeAndType),
+    example("commitAndPush0 sends multi-byte characters of a UTF-8 text file unchanged", testMultiByteText),
+    example("commitAndPush0 retries when GitHub returns 500", testRetryInternalServerError),
+    example(
+      "commitAndPush0 waits 1 second before each blob request, each tree request and the commit request",
+      testWaitBeforeEachRequest,
+    ),
+    example(
+      "doesBranchExist returns false when GitHub returns a branch with a different name",
+      testDoesBranchExistOtherName,
+    ),
+    example("commitAndPush0 returns BranchNotFound when GitHub returns only other branches", testOnlyOtherBranches),
+    example("commitAndPush0 changes nothing on GitHub when GitHub returns 404 for the branch", testBranchNotFound),
+    example("commitAndPush0 logs one warning when it cannot get the branch tree", testLogBranchTreeNotAvailable),
+    example("commitAndPush0 uploads no file when one of the files is outside the baseDir", testFileOutsideBaseDir),
+    /* } #303: Check the details of the requests */
   )
 
   implicit val canLog: CanLog = FakeGitHubServer.noOpCanLog
@@ -226,6 +251,7 @@ object GitHubApiSpec extends Properties {
     treeBatchConfig: Data.TreeBatchConfig = GitHubApi.defaultTreeBatchConfig,
     maxRateLimitWait: Data.MaxRateLimitWait = GitHubApi.defaultMaxRateLimitWait,
     log: CanLog = FakeGitHubServer.noOpCanLog,
+    otherDirs: Vector[File] = Vector.empty,
   ): (Either[GitHubError, Option[GitRef]], State) = {
     implicit val canLog: CanLog = log
     val program                 = for {
@@ -239,7 +265,7 @@ object GitHubApiSpec extends Properties {
                       Data.Branch(config.branch),
                       Data.BaseDir(baseDir),
                       Data.CommitMessage("Test commit"),
-                      allDirs(baseDir),
+                      allDirs(baseDir).appendVector(otherDirs),
                       isText,
                       GitHubApi.essentialHeaders,
                       forcePush,
@@ -1611,5 +1637,235 @@ object GitHubApiSpec extends Properties {
     }
 
   /* } #296: Log the progress */
+
+  /* #303: Check the details of the requests { */
+
+  private def headerValues(request: FakeGitHubServer.RecordedRequest, name: String): List[String] =
+    request.headers.headers.collect { case header if header.name === CIString(name) => header.value }
+
+  private def everyRequestHas(name: String, value: String): Result = {
+    val (result, state) = publishLogo(List.empty[FakeGitHubServer.Failure])
+    Result.all(
+      List(
+        publishedSha(result) ==== published,
+        state.requests.length ==== everyRequest.length,
+      ) ++ everyRequest.map {
+        case (method, pathPart) =>
+          (FakeGitHubServer.requestsTo(state, method, pathPart).map(headerValues(_, name)) ==== Vector(List(value)))
+            .log(s"$method $pathPart")
+      }
+    )
+  }
+
+  def testAccessTokenOfEveryRequest: Result = everyRequestHas("Authorization", "token test-token")
+
+  def testUserAgentOfEveryRequest: Result = everyRequestHas("user-agent", "sbt-github-pages")
+
+  def testDoesBranchExistAccessToken: Result = {
+    val config          = FakeGitHubServer.Config.default
+    val (exists, state) = runDoesBranchExist(config, config.branch)
+    Result.all(
+      List(
+        exists ==== Right(true),
+        state.requests.map(headerValues(_, "Authorization")) ==== Vector(List("token test-token")),
+      )
+    )
+  }
+
+  def testCommitAndPushGitHubApiConfig: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(baseDir, List("images/logo.png" -> binaryContent))
+      val config          = FakeGitHubServer.Config.default.copy(basePath = Uri.Path.unsafeFromString("/api/v3"))
+      val gitHubApiConfig = Data
+        .GitHubApiConfig
+        .default
+        .copy(
+          baseUrl = Data.GitHubApiConfig.BaseUrl("https://github.example.com/api/v3/"),
+          headers = Data.GitHubApiConfig.Headers(Map("x-extra" -> "extra-value")),
+        )
+      val (result, state) = TestControl
+        .executeEmbed(
+          for {
+            state      <- Ref.of[IO, State](State.empty)
+            result     <- GitHubApi.commitAndPush[IO](
+                            FakeGitHubServer.client(config, state),
+                            Data.GitHubRepoWithAuth(
+                              Data.GitHubRepo(Data.GitHubRepo.Org(config.org), Data.GitHubRepo.Repo(config.repo)),
+                              Data.GitHubRepoWithAuth.AccessToken("test-token").some,
+                            ),
+                            Data.Branch(config.branch),
+                            Data.BaseDir(baseDir),
+                            Data.CommitMessage("Test commit"),
+                            allDirs(baseDir),
+                            isText,
+                            GitHubApi.essentialHeaders,
+                          )(gitHubApiConfig)
+            finalState <- state.get
+          } yield (result, finalState)
+        )
+        .unsafeRunSync()
+      val repoUrl         = "https://github.example.com/api/v3/repos/test-org/test-repo/git/"
+      Result.all(
+        List(
+          publishedSha(result) ==== published,
+          state.requests.length ==== everyRequest.length,
+          state.requests.map(_.uri.renderString).filterNot(_.startsWith(repoUrl)) ==== Vector.empty[String],
+          state.requests.map(headerValues(_, "x-extra")) ==== state.requests.map(_ => List("extra-value")),
+        )
+      )
+    }
+
+  def testBlobRequestBody: Result = {
+    val (_, state) = publishLogo(List.empty[FakeGitHubServer.Failure])
+    Result.all(
+      List(
+        FakeGitHubServer.requestsTo(state, "POST", "/git/blobs").map(request => parse(request.body)) ==== Vector(
+          Right(Json.obj("content" -> Json.fromString("AAECA//+"), "encoding" -> Json.fromString("base64")))
+        ),
+        FakeGitHubServer.blobContents(state) ==== Right(List(binaryContent.toVector)),
+      )
+    )
+  }
+
+  def testTreeEntryModeAndType: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(baseDir, List("a.html" -> "Hello".getBytes("UTF-8"), "b.png" -> binaryContent))
+      val (_, state) = runCommitAndPush(FakeGitHubServer.Config.default, baseDir, forcePush = false)
+      FakeGitHubServer.treeRequests(state).map(_.flatMap(_.tree).sortBy(_.path)) ==== Right(
+        List[TreeData](
+          TreeDataBlob("a.html", "100644", "blob", "Hello"),
+          TreeDataSha("b.png", "100644", "blob", FakeGitHubServer.blobSha(1)),
+        )
+      )
+    }
+
+  def testMultiByteText: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      val content    = "<p>안녕하세요 😀</p>\n"
+      writeFiles(baseDir, List("index.html" -> content.getBytes("UTF-8")))
+      val (_, state) = runCommitAndPush(FakeGitHubServer.Config.default, baseDir, forcePush = false)
+      FakeGitHubServer.treeRequests(state).map(inlineEntries) ==== Right(List("index.html" -> content))
+    }
+
+  def testRetryInternalServerError: Result =
+    publishedAfter(
+      List(FakeGitHubServer.Failure("POST", "/git/blobs", 1, Status.InternalServerError, serverErrorBody))
+    )(2.seconds)
+
+  def testWaitBeforeEachRequest: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(baseDir, binaryFiles(2))
+      val (result, state) =
+        runCommitAndPush(FakeGitHubServer.Config.default, baseDir, forcePush = false, Data.TreeBatchConfig(1, 1048576))
+      val repoPath        = "/repos/test-org/test-repo/git"
+      Result.all(
+        List(
+          publishedSha(result) ==== published,
+          state.requests.map(request => (request.method, request.path, request.at)) ==== Vector(
+            ("GET", s"$repoPath/refs/heads/gh-pages", 0.seconds),
+            ("GET", s"$repoPath/trees/head-commit-sha", 0.seconds),
+            ("POST", s"$repoPath/blobs", 1.second),
+            ("POST", s"$repoPath/blobs", 2.seconds),
+            ("POST", s"$repoPath/trees", 3.seconds),
+            ("POST", s"$repoPath/trees", 4.seconds),
+            ("POST", s"$repoPath/commits", 5.seconds),
+            ("PATCH", s"$repoPath/refs/heads/gh-pages", 5.seconds),
+          ),
+        )
+      )
+    }
+
+  def testDoesBranchExistOtherName: Result = {
+    val branch      = Json.obj(
+      "name"   -> Json.fromString("gh-pages-old"),
+      "commit" -> FakeGitHubServer.refInfoJson("some-sha"),
+    )
+    val (exists, _) = checkBranch(FakeGitHubServer.Failure("GET", "/branches/", 1, Status.Ok, branch))
+    exists ==== Right(false)
+  }
+
+  def testOnlyOtherBranches: Result = {
+    val refs            = Json.arr(
+      List("gh-pages-old", "gh-pages-2").map(branch =>
+        FakeGitHubServer.refJson(FakeGitHubServer.Config.default.copy(branch = branch), "some-sha")
+      )*
+    )
+    val (result, state) =
+      publishLogo(List(FakeGitHubServer.Failure("GET", "/git/refs/heads/", Int.MaxValue, Status.Ok, refs)))
+    Result.all(
+      List(
+        result ==== Left(
+          GitHubError.branchNotFound(
+            Data.GitHubRepo(Data.GitHubRepo.Org("test-org"), Data.GitHubRepo.Repo("test-repo")),
+            Data.Branch("gh-pages"),
+          )
+        ),
+        state.requests.map(_.path) ==== Vector("/repos/test-org/test-repo/git/refs/heads/gh-pages"),
+      )
+    )
+  }
+
+  private def notFound(pathPart: String): FakeGitHubServer.Failure =
+    FakeGitHubServer.Failure(
+      "GET",
+      pathPart,
+      Int.MaxValue,
+      Status.NotFound,
+      Json.obj(
+        "message"           -> Json.fromString("Not Found"),
+        "documentation_url" -> Json.fromString("https://docs.github.com"),
+      ),
+    )
+
+  private def changeRequestCount(state: State): Int =
+    state.requests.count(request => request.method === "POST" || request.method === "PATCH")
+
+  def testBranchNotFound: Result = {
+    val (result, state) = publishLogo(List(notFound("/git/refs/heads/")))
+    Result.all(
+      List(
+        result.matchPattern { case Left(GitHubError.RequestFailure(GHError.NotFoundError("Not Found", _))) => },
+        changeRequestCount(state) ==== 0,
+      )
+    )
+  }
+
+  def testLogBranchTreeNotAvailable: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(baseDir, List("images/logo.png" -> binaryContent))
+      val config               = FakeGitHubServer.Config.default.copy(failures = List(notFound("/git/trees/")))
+      val (result, _, entries) = runWithLog(config, baseDir, GitHubApi.defaultTreeBatchConfig)
+      Result.all(
+        List(
+          publishedSha(result) ==== published,
+          FakeGitHubServer.messagesOf(Level.warn, entries) ==== Vector(
+            "Could not get the files of the commit head-commit-sha, so all the files will be uploaded. " +
+              "GitHubError: Access GitHub API has failed - NotFoundError(Not Found, https://docs.github.com)"
+          ),
+        )
+      )
+    }
+
+  def testFileOutsideBaseDir: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      SbtIo.withTemporaryDirectory { otherDir =>
+        writeFiles(baseDir, List("images/logo.png" -> binaryContent))
+        writeFiles(otherDir, List("outside.png" -> Array[Byte](5)))
+        val (result, state) = runCommitAndPush(
+          FakeGitHubServer.Config.default,
+          baseDir,
+          forcePush = false,
+          otherDirs = Vector(otherDir),
+        )
+        Result.all(
+          List(
+            result.matchPattern { case Left(GitHubError.FileHandling(_, FileError.NotInBaseDir(_, _))) => },
+            changeRequestCount(state) ==== 0,
+          )
+        )
+      }
+    }
+
+  /* } #303: Check the details of the requests */
 
 }

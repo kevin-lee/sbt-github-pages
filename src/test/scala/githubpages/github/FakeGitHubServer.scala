@@ -30,7 +30,15 @@ import scala.concurrent.duration.FiniteDuration
 object FakeGitHubServer {
 
   /** @param at when the server got the request */
-  final case class RecordedRequest(method: String, path: String, body: String, at: FiniteDuration)
+  final case class RecordedRequest(
+    method: String,
+    uri: Uri,
+    headers: Headers,
+    body: String,
+    at: FiniteDuration,
+  ) {
+    val path: String = uri.path.renderString
+  }
 
   /** An entry of the tree of the branch before the test publishes. */
   final case class BranchEntry(path: String, mode: String, entryType: String, sha: String)
@@ -74,12 +82,14 @@ object FakeGitHubServer {
     val empty: State = State(Vector.empty, 0, 0, 0)
   }
 
-  /** @param maxTreeEntries GitHub fails with 422 (request timed out) if a "Create a tree" request has more entries
+  /** @param basePath the path of the base URL of the GitHub API, for example `/api/v3` for GitHub Enterprise Server.
+    * @param maxTreeEntries GitHub fails with 422 (request timed out) if a "Create a tree" request has more entries
     *                       than this.
     * @param maxTreeRequestBytes GitHub fails with 422 (request timed out) if a "Create a tree" request body has more
     *                            bytes than this.
     */
   final case class Config(
+    basePath: Uri.Path,
     org: String,
     repo: String,
     branch: String,
@@ -93,6 +103,7 @@ object FakeGitHubServer {
   object Config {
     def default: Config =
       Config(
+        Root,
         "test-org",
         "test-repo",
         "gh-pages",
@@ -151,7 +162,7 @@ object FakeGitHubServer {
 
   private val someUrl: String = "https://api.github.com/some-url"
 
-  private def refJson(config: Config, sha: String): Json =
+  def refJson(config: Config, sha: String): Json =
     Json.obj(
       "ref"     -> s"refs/heads/${config.branch}".asJson,
       "node_id" -> "some-node-id".asJson,
@@ -212,18 +223,19 @@ object FakeGitHubServer {
   def app(config: Config, state: Ref[IO, State]): HttpApp[IO] = {
     import github4s.Decoders.*
 
-    val repoPath = Root / "repos" / config.org / config.repo / "git"
+    val root     = config.basePath
+    val repoPath = root / "repos" / config.org / config.repo / "git"
 
     HttpApp[IO] { request =>
       for {
         body <- request.bodyText.compile.string
         now  <- IO.monotonic
-        recorded = RecordedRequest(request.method.name, request.uri.path.renderString, body, now)
+        recorded = RecordedRequest(request.method.name, request.uri, request.headers, body, now)
         newState <- state.updateAndGet(s => s.copy(requests = s.requests :+ recorded))
         failure = findFailure(config, newState, recorded)
         response <- failure.fold((request.method, request.uri.path) match {
                       case (GET, path)
-                           if path === Root / "repos" / config.org / config.repo / "branches" / config.branch =>
+                           if path === root / "repos" / config.org / config.repo / "branches" / config.branch =>
                         Ok(
                           Json.obj(
                             "name"   -> config.branch.asJson,
