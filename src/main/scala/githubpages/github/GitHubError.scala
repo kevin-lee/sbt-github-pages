@@ -3,7 +3,7 @@ package githubpages.github
 import errors.StackTraceToString
 import filef.FileError
 import github4s.GHError
-import githubpages.github.Data.{Branch, GitHubPagesBranch, GitHubRepo, MaxRateLimitWait}
+import githubpages.github.Data.{Branch, GitHubPagesBranch, GitHubRepo, MaxRateLimitWait, SiteDir}
 import io.circe.parser.parse
 
 import java.io.File
@@ -54,6 +54,18 @@ object GitHubError {
 
   final case class PagePublishBranchNotExist(gitHubRepo: GitHubRepo, branch: GitHubPagesBranch) extends GitHubError
 
+  final case class SiteDirNotFound(siteDir: SiteDir) extends GitHubError
+  object SiteDirNotFound {
+    private[GitHubError] def apply(siteDir: SiteDir): GitHubError =
+      new SiteDirNotFound(siteDir)
+  }
+
+  final case class NoFilesToPublish(siteDir: SiteDir) extends GitHubError
+  object NoFilesToPublish {
+    private[GitHubError] def apply(siteDir: SiteDir): GitHubError =
+      new NoFilesToPublish(siteDir)
+  }
+
   final case class ConnectionFailure(forWhat: String, throwable: Throwable) extends GitHubError
   object ConnectionFailure {
     private[GitHubError] def apply(forWhat: String, throwable: Throwable): GitHubError =
@@ -92,6 +104,10 @@ object GitHubError {
 
   def pagePublishBranchNotExist(gitHubRepo: GitHubRepo, branch: GitHubPagesBranch): GitHubError =
     PagePublishBranchNotExist(gitHubRepo, branch)
+
+  def siteDirNotFound(siteDir: SiteDir): GitHubError = SiteDirNotFound(siteDir)
+
+  def noFilesToPublish(siteDir: SiteDir): GitHubError = NoFilesToPublish(siteDir)
 
   def connectionFailure(forWhat: String, throwable: Throwable): GitHubError = ConnectionFailure(forWhat, throwable)
 
@@ -149,6 +165,16 @@ object GitHubError {
          |To create it, please ${AnsiColor.BLUE}visit the following link${AnsiColor.RESET} and read sbt-github-pages document.
          |${AnsiColor.BLUE}https://sbt-github-pages.kevinly.dev/docs/run#create-gh-pages-branch${AnsiColor.RESET}
          |""".stripMargin
+
+    case SiteDirNotFound(siteDir) =>
+      s"GitHubError: The site folder ${siteDir.siteDir.getAbsolutePath} does not exist or is not a folder. " +
+        "Check the value of gitHubPagesSiteDir, and build the site before you publish it."
+
+    case NoFilesToPublish(siteDir) =>
+      s"GitHubError: The site folder ${siteDir.siteDir.getAbsolutePath} has no files to publish. " +
+        "A .nojekyll file alone does not count, and the plugin ignores the folders " +
+        "set by gitHubPagesDirsToIgnore and gitHubPagesIgnoreDotDirs. " +
+        "Check the value of gitHubPagesSiteDir, and build the site before you publish it."
 
     case ConnectionFailure(forWhat, throwable) =>
       s"GitHubError: The connection to GitHub failed when $forWhat - ${renderThrowable(throwable)}"

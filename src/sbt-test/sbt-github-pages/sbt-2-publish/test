@@ -91,6 +91,34 @@ $ mkdir site-empty
 > resetFakeGitHub
 > checkFailsWithoutSiteDir
 
+# Fail with gitHubPagesNoJekyll := true (default) too, and do not create .nojekyll or the site folder.
+# If the plugin created .nojekyll first, it would replace the whole site with only .nojekyll.
+> session clear
+> 'set gitHubPagesSiteDir := baseDirectory.value / "site-empty"'
+> resetFakeGitHub
+> checkFailsWithNothingToPush
+$ absent site-empty/.nojekyll
+
+> 'set gitHubPagesSiteDir := baseDirectory.value / "no-such-site"'
+> resetFakeGitHub
+> checkFailsWithoutSiteDir
+$ absent no-such-site
+
+# Fail when the site folder has only the .nojekyll of an earlier publish
+$ mkdir site-only-no-jekyll
+$ touch site-only-no-jekyll/.nojekyll
+> 'set gitHubPagesSiteDir := baseDirectory.value / "site-only-no-jekyll"'
+> resetFakeGitHub
+> checkFailsWithNothingToPush
+
+# Fail when the site folder has files only in the ignored folders
+$ mkdir site-only-ignored/target
+$ touch site-only-ignored/target/a.html
+> 'set gitHubPagesSiteDir := baseDirectory.value / "site-only-ignored"'
+> resetFakeGitHub
+> checkFailsWithNothingToPush
+$ absent site-only-ignored/.nojekyll
+
 # Fail when there is no GitHub token
 > session clear
 > set gitHubPagesGitHubToken := None

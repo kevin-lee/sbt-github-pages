@@ -18,7 +18,7 @@ lazy val checkOnlyDocsIgnored      = taskKey[Unit]("Check the published files wi
 lazy val checkNoJekyllNotPublished = taskKey[Unit]("Check the published files with gitHubPagesNoJekyll := false")
 
 lazy val publishError                = taskKey[Option[String]]("Run publishToGitHubPages and return its error message if it fails")
-lazy val checkFailsWithNothingToPush = taskKey[Unit]("Check that publishing an empty site folder fails")
+lazy val checkFailsWithNothingToPush = taskKey[Unit]("Check that publishing a site folder without files to publish fails")
 lazy val checkFailsWithoutSiteDir    = taskKey[Unit]("Check that publishing a site folder that does not exist fails")
 lazy val checkFailsWithoutToken      = taskKey[Unit]("Check that publishing without a GitHub token fails")
 lazy val checkFailsWithoutBranch     = taskKey[Unit]("Check that publishing to a branch that does not exist fails")
@@ -82,7 +82,7 @@ lazy val root = (project in file("."))
       failIfAny(
         FakeGitHub.checkFailure(
           publishError.value,
-          List("There was nothing to push to gh-pages at test-org/test-repo"),
+          List(gitHubPagesSiteDir.value.getAbsolutePath, "has no files to publish", "gitHubPagesSiteDir"),
           List(branchCheck("gh-pages")),
         )
       ),
@@ -90,7 +90,7 @@ lazy val root = (project in file("."))
       failIfAny(
         FakeGitHub.checkFailure(
           publishError.value,
-          List("No files to commit in the dir at"),
+          List(gitHubPagesSiteDir.value.getAbsolutePath, "does not exist", "gitHubPagesSiteDir"),
           List(branchCheck("gh-pages")),
         )
       ),
