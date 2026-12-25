@@ -57,6 +57,7 @@ object GitHubPagesPlugin extends AutoPlugin {
     headers: Map[String, String],
     forcePush: Boolean,
     treeBatchConfig: Data.TreeBatchConfig,
+    maxRateLimitWait: Data.MaxRateLimitWait,
   ): F[Either[GitHubError, Option[Ref]]] =
     EitherT(
       FileF.getAllDirsRecursively(
@@ -108,6 +109,7 @@ object GitHubPagesPlugin extends AutoPlugin {
                         headers,
                         forcePush,
                         treeBatchConfig,
+                        maxRateLimitWait,
                       )(gitHubApiConfig)
                     )
         } yield result
@@ -162,6 +164,7 @@ object GitHubPagesPlugin extends AutoPlugin {
     gitHubPagesOrgName                                    := gitRemoteInfo._1,
     gitHubPagesRepoName                                   := gitRemoteInfo._2,
     gitHubPagesPublishRequestTimeout                      := DefaultGitHubPagesPublishRequestTimeout,
+    gitHubPagesPublishMaxRateLimitWait                    := GitHubApi.defaultMaxRateLimitWait.maxRateLimitWait,
     gitHubPagesBranchExists                               := Def.uncached {
       val gitHubPagesBranchValue     = gitHubPagesBranch.value
       import sys.process.*
@@ -327,6 +330,8 @@ object GitHubPagesPlugin extends AutoPlugin {
         gitHubPagesPublishTreeBatchMaxBytes.value,
       )
 
+      val maxRateLimitWait = Data.MaxRateLimitWait(gitHubPagesPublishMaxRateLimitWait.value)
+
       val gitHubApiConfig: GitHubApiConfig = GitHubApiConfig(
         baseUrl = GitHubApiConfig.BaseUrl(gitHubPagesGitHubBaseUrl.value),
         authorizeUrl = GitHubApiConfig.AuthorizeUrl(gitHubPagesGitHubAuthorizeUrl.value),
@@ -375,9 +380,10 @@ object GitHubPagesPlugin extends AutoPlugin {
                         .doesBranchExist[IO](
                           client,
                           gitHubRepo,
-                          Data.Branch(gitHubPagesPublishBranch.gitHubPagesBranch)
+                          Data.Branch(gitHubPagesPublishBranch.gitHubPagesBranch),
+                          maxRateLimitWait,
                         )
-                        .rightT[GitHubError]
+                        .eitherT
 
                     _      <- if (pageBranchExists) IO.unit.rightT
                               else
@@ -396,6 +402,7 @@ object GitHubPagesPlugin extends AutoPlugin {
                                 GitHubApi.essentialHeaders,
                                 forcePush,
                                 treeBatchConfig,
+                                maxRateLimitWait,
                               ).eitherT
                   } yield result).value
                 }

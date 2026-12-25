@@ -124,6 +124,14 @@ trait GitHubPagesKeys extends GitHubPagesKeysCompat {
         raw"""If not set, the default value is ${DefaultGitHubPagesPublishRequestTimeout.toString.replace(" ", ".")}"""
     )
 
+  lazy val gitHubPagesPublishMaxRateLimitWait: SettingKey[FiniteDuration] =
+    settingKey[FiniteDuration](
+      "The longest time that one GitHub API request waits in total when GitHub limits the requests (403 or 429). " +
+        "The plugin waits as long as GitHub asks and then sends the request again. " +
+        "If GitHub asks for a longer wait than this, publishing fails at once and the error says when to try again. " +
+        s"(default: ${GitHubApi.defaultMaxRateLimitWait.maxRateLimitWait.toString})"
+    )
+
   lazy val gitHubPagesUseGithubTokenForGitHubPagesBranchCreation: SettingKey[Boolean] =
     settingKey[Boolean](
       "Whether to use the GitHub token when creating the GitHub Pages branch. (default: `true`)" +

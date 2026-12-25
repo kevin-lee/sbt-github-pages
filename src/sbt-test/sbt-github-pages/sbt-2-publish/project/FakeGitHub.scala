@@ -27,6 +27,18 @@ object FakeGitHub {
   /* The files of the GitHub Pages branch before publishing: (path, blob SHA) */
   private val branchFiles = new AtomicReference[List[(String, String)]](List.empty[(String, String)])
 
+  /* What happens to the next "Create a tree" requests, in this order */
+  private val faults = new ConcurrentLinkedQueue[String]()
+
+  def setFaults(): Unit = List("drop", "limit", "stall", "none", "cut").foreach(fault => faults.add(fault))
+
+  def setRateLimit(): Unit = {
+    val _ = faults.add("limit")
+  }
+
+  def checkFaultsUsed(): List[String] =
+    if (faults.isEmpty) List.empty[String] else List(s"The faults $faults were not used")
+
   lazy val server: HttpServer = {
     val s = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
     s.createContext(
@@ -75,6 +87,37 @@ object FakeGitHub {
   private val authorJson = """{"date":"2026-12-05T00:00:00Z","name":"test","email":"test@test.test"}"""
 
   private def handle(exchange: HttpExchange): Unit = {
+    val isTreeRequest =
+      exchange.getRequestMethod == "POST" && exchange.getRequestURI.getPath.endsWith("/git/trees")
+    (if (isTreeRequest) Option(faults.poll()) else None) match {
+      case Some("drop")  =>
+        exchange.close()
+      case Some("limit") =>
+        val bytes = """{"message":"You have exceeded a secondary rate limit."}""".getBytes(StandardCharsets.UTF_8)
+        exchange.getRequestBody.readAllBytes()
+        exchange.getResponseHeaders.add("Content-Type", "application/json")
+        exchange.getResponseHeaders.add("Retry-After", "1")
+        exchange.sendResponseHeaders(429, bytes.length.toLong)
+        exchange.getResponseBody.write(bytes)
+        exchange.close()
+      case Some("cut")   =>
+        /* The connection is lost in the middle of the response. */
+        exchange.getRequestBody.readAllBytes()
+        exchange.getResponseHeaders.add("Content-Type", "application/json")
+        exchange.sendResponseHeaders(201, 1000L)
+        exchange.getResponseBody.write("{".getBytes(StandardCharsets.UTF_8))
+        exchange.getResponseBody.flush()
+        exchange.close()
+      case Some("stall") =>
+        /* Longer than the gitHubPagesPublishRequestTimeout of the test */
+        Thread.sleep(4000)
+        exchange.close()
+      case Some(_) | None =>
+        respond(exchange)
+    }
+  }
+
+  private def respond(exchange: HttpExchange): Unit = {
     val method = exchange.getRequestMethod
     val path   = exchange.getRequestURI.getPath
     val body   = new String(exchange.getRequestBody.readAllBytes(), StandardCharsets.UTF_8)

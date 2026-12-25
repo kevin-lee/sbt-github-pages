@@ -16,4 +16,20 @@
 > publishToGitHubPages
 > checkNothingUploaded
 
+# Publish when the server drops a connection, limits the requests, does not answer in time and cuts a response
+> set gitHubPagesPublishTreeBatchMaxEntries := 2
+> set gitHubPagesPublishTreeBatchMaxBytes := 1000000
+> set gitHubPagesPublishRequestTimeout := scala.concurrent.duration.DurationInt(2).seconds
+> resetFakeGitHub
+> setFaults
+> publishToGitHubPages
+> checkFaultsUsed
+> checkBatchedByMaxEntries
+
+# Fail when GitHub asks for a longer wait than gitHubPagesPublishMaxRateLimitWait
+> set gitHubPagesPublishMaxRateLimitWait := scala.concurrent.duration.DurationInt(0).seconds
+> setRateLimit
+-> publishToGitHubPages
+> checkFaultsUsed
+
 > stopFakeGitHub

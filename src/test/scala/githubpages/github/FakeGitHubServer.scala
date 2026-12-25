@@ -2,6 +2,7 @@ package githubpages.github
 
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
+import fs2.Stream
 import github4s.domain.*
 import io.circe.Json
 import io.circe.parser.decode
@@ -12,7 +13,10 @@ import org.http4s.Status
 import org.http4s.circe.*
 import org.http4s.client.Client
 import org.http4s.dsl.io.*
+import org.typelevel.ci.CIString
 
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.FiniteDuration
 
 /** A fake GitHub API server for the Git Database API calls that `GitHubApi.commitAndPush0` makes.
@@ -32,8 +36,36 @@ object FakeGitHubServer {
     def file(path: String, sha: String): BranchEntry = BranchEntry(path, "100644", "blob", sha)
   }
 
-  /** The server fails the first `times` requests that have the `method` and a path with `pathPart`. */
-  final case class Failure(method: String, pathPart: String, times: Int, status: Status, body: Json)
+  /** The first `times` requests that have the `method` and a path with `pathPart` get `response`.
+    * `response` can also raise an error to simulate a connection failure.
+    */
+  final case class Failure(method: String, pathPart: String, times: Int, response: IO[Response[IO]])
+  object Failure {
+    def apply(method: String, pathPart: String, times: Int, status: Status, body: Json): Failure =
+      withHeaders(method, pathPart, times, status, body, List.empty[(String, String)])
+
+    def withHeaders(
+      method: String,
+      pathPart: String,
+      times: Int,
+      status: Status,
+      body: Json,
+      headers: List[(String, String)],
+    ): Failure =
+      Failure(
+        method,
+        pathPart,
+        times,
+        IO.pure(
+          Response[IO](status)
+            .withEntity(body)
+            .putHeaders(headers.map { case (name, value) => Header.Raw(CIString(name), value): Header.ToRaw }*)
+        ),
+      )
+
+    def raise(method: String, pathPart: String, times: Int, throwable: Throwable): Failure =
+      Failure(method, pathPart, times, IO.raiseError[Response[IO]](throwable))
+  }
 
   final case class State(requests: Vector[RecordedRequest], blobCount: Int, treeCount: Int, commitCount: Int)
   object State {
@@ -91,6 +123,20 @@ object FakeGitHubServer {
     override def info(throwable: Throwable)(message: => String): Unit  = ()
     override def warn(message: => String): Unit                        = ()
     override def warn(throwable: Throwable)(message: => String): Unit  = ()
+    override def error(message: => String): Unit                       = ()
+    override def error(throwable: Throwable)(message: => String): Unit = ()
+  }
+
+  /** Adds each warning to `warnings` and ignores the other messages. */
+  def warningsTo(warnings: AtomicReference[Vector[String]]): CanLog = new CanLog {
+    override def debug(message: => String): Unit                       = ()
+    override def debug(throwable: Throwable)(message: => String): Unit = ()
+    override def info(message: => String): Unit                        = ()
+    override def info(throwable: Throwable)(message: => String): Unit  = ()
+    override def warn(message: => String): Unit                        = {
+      val _ = warnings.updateAndGet(_ :+ message)
+    }
+    override def warn(throwable: Throwable)(message: => String): Unit  = warn(message)
     override def error(message: => String): Unit                       = ()
     override def error(throwable: Throwable)(message: => String): Unit = ()
   }
@@ -232,12 +278,31 @@ object FakeGitHubServer {
                         NotFound(
                           Json.obj("message" -> s"Not Found: ${method.name} ${path.renderString}".asJson)
                         )
-                    })(failed => IO.pure(Response[IO](failed.status).withEntity(failed.body)))
+                    })(_.response)
       } yield response
     }
   }
 
-  def client(config: Config, state: Ref[IO, State]): Client[IO] = Client.fromHttpApp(app(config, state))
+  private val lostInBodyHeader: CIString = CIString("x-fake-lost-in-body")
+
+  /** A response that loses the connection after a part of its body. */
+  val lostInBody: Response[IO] = Response[IO](Status.Created).putHeaders(Header.Raw(lostInBodyHeader, "true"))
+
+  /* Client.fromHttpApp never ends if the body of a response raises an error, so this adds the error after it. */
+  def client(config: Config, state: Ref[IO, State]): Client[IO] = {
+    val underlying = Client.fromHttpApp(app(config, state))
+    Client[IO] { request =>
+      underlying.run(request).map { response =>
+        if (response.headers.get(lostInBodyHeader).isDefined)
+          response.withBodyStream(
+            Stream.emits("{\"sha\":".getBytes(java.nio.charset.StandardCharsets.UTF_8)).covary[IO] ++
+              Stream.raiseError[IO](new IOException("Connection reset by peer"))
+          )
+        else
+          response
+      }
+    }
+  }
 
   def treeRequests(state: State): Either[String, List[NewTreeRequest]] = {
     import github4s.Decoders.*

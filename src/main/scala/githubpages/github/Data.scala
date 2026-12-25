@@ -6,6 +6,7 @@ import github4s.GithubConfig
 import github4s.domain.TreeResult
 
 import java.io.File
+import scala.concurrent.duration.FiniteDuration
 
 /** @author Kevin Lee
   * @since 2020-05-27
@@ -108,6 +109,9 @@ object Data {
     *                 An entry that does not fit in this size is sent alone in its own request.
     */
   final case class TreeBatchConfig(maxEntries: Int, maxBytes: Int)
+
+  /** The longest time that one request waits in total when GitHub limits the requests (`403` or `429`). */
+  final case class MaxRateLimitWait(maxRateLimitWait: FiniteDuration) extends AnyVal
 
   final case class IsText(blobConfig: BlobConfig) extends ((File, Array[Byte]) => Boolean) {
 
