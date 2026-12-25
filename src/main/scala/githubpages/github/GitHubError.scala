@@ -78,6 +78,9 @@ object GitHubError {
     case RelativePathNotFound(file) =>
       s"GitHubError: Relative path for the file ${file.toString} is not found."
 
+    case RequestFailure(GHError.UnprocessableEntityError(message, Nil)) =>
+      s"GitHubError: Access GitHub API has failed - 422: $message"
+
     case RequestFailure(ghError) =>
       s"GitHubError: Access GitHub API has failed - $ghError"
 

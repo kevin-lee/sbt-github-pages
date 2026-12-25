@@ -8,12 +8,14 @@ import effectie.core.Fx
 import effectie.syntax.all.*
 import extras.cats.syntax.either.*
 import filef.FileF
+import fs2.Stream
 import github4s.algebras.GithubAPIs
 import github4s.domain.*
 import github4s.http.HttpClient
 import github4s.interpreters.StaticAccessToken
 import github4s.{GHError, GHResponse, GithubClient, GithubConfig}
 import githubpages.github.Data.{CommitInfo, GitHubApiConfig}
+import io.circe.parser.parse
 import io.circe.syntax.*
 import io.circe.{Json, Printer}
 import loggerf.core.Log
@@ -22,6 +24,7 @@ import org.http4s.client.Client
 
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.Base64
 import scala.concurrent.duration.*
 
@@ -97,37 +100,108 @@ object GitHubApi {
     batchesReversed.reverse.map(_.entriesReversed.reverse)
   }
 
+  /** The same SHA as `git hash-object` returns for a file with the given content. */
+  private[github] def gitBlobSha(bytes: Array[Byte]): Data.BlobSha = {
+    val header = s"blob ${bytes.length.toString}\u0000".getBytes(StandardCharsets.UTF_8)
+    val sha1   = MessageDigest.getInstance("SHA-1")
+    sha1.update(header)
+    Data.BlobSha(sha1.digest(bytes).map(byte => f"$byte%02x").mkString)
+  }
+
+  /* The wait before each retry. A request is sent at most `retryDelays.length + 1` times. */
+  private val retryDelays: List[FiniteDuration] = List(2.seconds, 4.seconds, 8.seconds)
+
+  /* GitHub's message is "Sorry, your request timed out. ..." */
+  private def isRequestTimedOut(error: GHError): Boolean = error match {
+    case GHError.UnprocessableEntityError(message, _) => message.contains("request timed out")
+    case _ => false
+  }
+
+  private def isRetryable(statusCode: Int, error: GHError): Boolean = statusCode >= 500 || isRequestTimedOut(error)
+
+  /** Sends the request, and sends it again if GitHub returns `5xx` or `422` (request timed out).
+    * Every request of this object is safe to repeat. A repeated blob or tree has the same SHA,
+    * a repeated commit is not used by any branch, and a repeated branch update sets the same commit.
+    */
+  private def sendWithRetry[F[_]: Fx: Temporal: Log, A](
+    description: String
+  )(request: F[GHResponse[A]]): F[GHResponse[A]] =
+    retryDelays.zipWithIndex.foldRight(request) {
+      case ((delay, index), nextTry) =>
+        request.flatMap { response =>
+          response.result match {
+            case Left(err) if isRetryable(response.statusCode, err) =>
+              pureOf(err)
+                .log(err =>
+                  warn(
+                    s"GitHub failed when $description (status code: ${response.statusCode.toString}). " +
+                      s"Trying again in ${delay.toString} (retry ${(index + 1).toString}/${retryDelays.length.toString}). " +
+                      GitHubError.render(GitHubError.requestFailure(err))
+                  )
+                ) *> Temporal[F].sleep(delay) *> nextTry
+
+            case Left(_) | Right(_) =>
+              pureOf(response)
+          }
+        }
+    }
+
+  private def sendRequest[F[_]: Fx: Temporal: Log, A](
+    description: String
+  )(request: F[GHResponse[A]]): EitherT[F, GitHubError, A] =
+    EitherT(sendWithRetry(description)(request).map(_.result.leftMap(GitHubError.requestFailure)))
+
+  /* github4s can decode a 422 response only if it has `errors`, but the "request timed out" response has no `errors`.
+   * Without this, the error is a JsonParsingError that hides the message from GitHub.
+   */
+  private def addErrorsIfMissing(body: String): String =
+    parse(body)
+      .toOption
+      .flatMap(_.asObject)
+      .filterNot(_.contains("errors"))
+      .fold(body)(_.add("errors", Json.arr()).asJson.noSpaces)
+
+  private def withReadable422[F[_]: Concurrent](client: Client[F]): Client[F] =
+    Client[F] { request =>
+      client.run(request).evalMap { response =>
+        if (response.status.code === 422)
+          response.bodyText.compile.string.map { body =>
+            response.withBodyStream(Stream.emits(addErrorsIfMissing(body).getBytes(StandardCharsets.UTF_8)).covary[F])
+          }
+        else
+          response.pure[F]
+      }
+    }
+
   /*
    * https://docs.github.com/en/rest/overview/resources-in-the-rest-api#abuse-rate-limits
    */
   private def githubWithAbuseRateLimit[F[_]: Temporal](github: GithubAPIs[F]): F[GithubAPIs[F]] =
     Temporal[F].sleep(1.second).as(github)
 
-  private def fetchHeadCommit[F[_]: Fx: Monad](
+  private def fetchHeadCommit[F[_]: Fx: Monad: Temporal: Log](
     github: GithubAPIs[F],
     gitHubRepo: Data.GitHubRepo,
     branch: Data.Branch,
     headers: Map[String, String],
   ): EitherT[F, GitHubError, Ref] =
-    EitherT(
-      processResponse(
-        github
-          .gitData
-          .getReference(
-            gitHubRepo.org.org,
-            gitHubRepo.repo.repo,
-            s"heads/${branch.branch}",
-            pagination = none,
-            headers,
-          )
-      )
+    sendRequest(s"getting the '${branch.branch}' branch")(
+      github
+        .gitData
+        .getReference(
+          gitHubRepo.org.org,
+          gitHubRepo.repo.repo,
+          s"heads/${branch.branch}",
+          pagination = none,
+          headers,
+        )
     ).subflatMap { refs =>
       refs
         .find(_.ref === s"refs/heads/${branch.branch}")
         .toRight(GitHubError.branchNotFound(gitHubRepo, branch))
     }
 
-  private def updateHead[F[_]: Fx: Monad](
+  private def updateHead[F[_]: Fx: Monad: Temporal: Log](
     github: GithubAPIs[F],
     gitHubRepo: Data.GitHubRepo,
     branch: Data.Branch,
@@ -135,48 +209,67 @@ object GitHubApi {
     headers: Map[String, String],
     force: Boolean,
   ): EitherT[F, GitHubError, Ref] =
-    EitherT(
-      processResponse(
-        github
-          .gitData
-          .updateReference(
-            gitHubRepo.org.org,
-            gitHubRepo.repo.repo,
-            s"heads/${branch.branch}",
-            commitSha.commitSha,
-            force = force,
-            headers,
-          )
-      )
+    sendRequest(s"updating the '${branch.branch}' branch")(
+      github
+        .gitData
+        .updateReference(
+          gitHubRepo.org.org,
+          gitHubRepo.repo.repo,
+          s"heads/${branch.branch}",
+          commitSha.commitSha,
+          force = force,
+          headers,
+        )
     )
 
-  private def processResponse[F[_]: Fx: Functor, A](
-    response: F[GHResponse[A]]
-  ): F[Either[GitHubError, A]] =
-    response.map(
-      _.result.leftMap(err => GitHubError.requestFailure(err))
-    )
-
-  private def findBaseTreeCommit[F[_]: Fx: Monad](
+  private def findBaseTreeCommit[F[_]: Fx: Monad: Temporal: Log](
     github: GithubAPIs[F],
     gitHubRepo: Data.GitHubRepo,
     commitSha: Option[Data.CommitSha],
     headers: Map[String, String],
   ): EitherT[F, GitHubError, Option[RefCommit]] =
     commitSha.flatTraverse(sha =>
-      EitherT(
-        processResponse(
-          github.gitData.getCommit(gitHubRepo.org.org, gitHubRepo.repo.repo, sha.commitSha, headers)
-        )
+      sendRequest(s"getting the commit ${sha.commitSha}")(
+        github.gitData.getCommit(gitHubRepo.org.org, gitHubRepo.repo.repo, sha.commitSha, headers)
       ).map(Option(_))
     )
 
-  private def createTreeDataList[F[_]: Fx: Monad: Temporal](
+  /** Gets the SHAs of all the files in the commit, so a file with one of these SHAs does not need an upload.
+    * It returns an empty set if GitHub does not return the tree, for example for a commit with no file,
+    * because the publish can continue without the SHAs. Then all the files are uploaded.
+    * If GitHub truncates a very large tree, only the files that are not in the result are uploaded.
+    */
+  private def fetchBlobShas[F[_]: Fx: Monad: Temporal: Log](
+    github: GithubAPIs[F],
+    gitHubRepo: Data.GitHubRepo,
+    commitSha: Data.CommitSha,
+    headers: Map[String, String],
+  ): F[Set[Data.BlobSha]] =
+    sendRequest(s"getting the files of the commit ${commitSha.commitSha}")(
+      github
+        .gitData
+        .getTree(gitHubRepo.org.org, gitHubRepo.repo.repo, commitSha.commitSha, recursive = true, headers)
+    )
+      .log(
+        err =>
+          warn(
+            s"Could not get the files of the commit ${commitSha.commitSha}, so all the files will be uploaded. " +
+              GitHubError.render(err)
+          ),
+        tree => debug(s"The commit ${commitSha.commitSha} has ${tree.tree.length.toString} tree entries"),
+      )
+      .fold(
+        _ => Set.empty[Data.BlobSha],
+        _.tree.collect { case entry if entry.`type` === blobType => Data.BlobSha(entry.sha) }.toSet,
+      )
+
+  private def createTreeDataList[F[_]: Fx: Monad: Temporal: Log](
     github: GithubAPIs[F],
     gitHubRepo: Data.GitHubRepo,
     baseDir: Data.BaseDir,
     files: List[File],
     isText: Data.IsText,
+    blobShasOnBranch: Set[Data.BlobSha],
     headers: Map[String, String],
   ): EitherT[F, GitHubError, List[TreeData]] = {
 
@@ -189,7 +282,7 @@ object GitHubApi {
     ): EitherT[F, GitHubError, TreeData] =
       for {
         githubWithRateLimit <- githubWithAbuseRateLimit(github).rightT
-        response            <- processResponse(
+        response            <- sendRequest(s"uploading $filePath")(
                                  githubWithRateLimit
                                    .gitData
                                    .createBlob(
@@ -200,7 +293,6 @@ object GitHubApi {
                                      headers,
                                    )
                                )
-                                 .eitherT
                                  .map(refInfo => TreeDataSha(filePath, blobMode, blobType, refInfo.sha): TreeData)
       } yield response
 
@@ -212,12 +304,16 @@ object GitHubApi {
       bytes: Array[Byte],
       isText: Data.IsText,
       headers: Map[String, String],
-    ): EitherT[F, GitHubError, TreeData] =
-      if (isText(file, bytes))
+    ): EitherT[F, GitHubError, TreeData] = {
+      val blobSha = gitBlobSha(bytes)
+      if (blobShasOnBranch.contains(blobSha))
+        pureOf(TreeDataSha(filePath, blobMode, blobType, blobSha.blobSha): TreeData).rightT[GitHubError]
+      else if (isText(file, bytes))
         pureOf(TreeDataBlob(filePath, blobMode, blobType, new String(bytes, StandardCharsets.UTF_8)): TreeData)
           .rightT[GitHubError]
       else
         treeDataWithBase64Encoding(github, gitHubRepo, filePath, bytes, headers)
+    }
 
     def processFile(
       github: GithubAPIs[F],
@@ -246,7 +342,7 @@ object GitHubApi {
     files.traverse(file => processFile(github, gitHubRepo, baseDir, file, isText, headers))
   }
 
-  private def createTree[F[_]: Fx: Temporal: Monad](
+  private def createTree[F[_]: Fx: Temporal: Monad: Log](
     github: GithubAPIs[F],
     gitHubRepo: Data.GitHubRepo,
     baseTreeSha: Option[String],
@@ -255,18 +351,16 @@ object GitHubApi {
   ): EitherT[F, GitHubError, TreeResult] =
     for {
       githubWithRateLimit <- githubWithAbuseRateLimit(github).rightT
-      response            <- EitherT(
-                               processResponse(
-                                 githubWithRateLimit
-                                   .gitData
-                                   .createTree(
-                                     gitHubRepo.org.org,
-                                     gitHubRepo.repo.repo,
-                                     baseTreeSha,
-                                     treeData,
-                                     headers,
-                                   )
-                               )
+      response            <- sendRequest("creating the tree")(
+                               githubWithRateLimit
+                                 .gitData
+                                 .createTree(
+                                   gitHubRepo.org.org,
+                                   gitHubRepo.repo.repo,
+                                   baseTreeSha,
+                                   treeData,
+                                   headers,
+                                 )
                              )
     } yield response
 
@@ -312,7 +406,7 @@ object GitHubApi {
       )
   }
 
-  private def createCommit[F[_]: Fx: Monad: Temporal](
+  private def createCommit[F[_]: Fx: Monad: Temporal: Log](
     github: GithubAPIs[F],
     gitHubRepo: Data.GitHubRepo,
     commitMessage: Data.CommitMessage,
@@ -322,20 +416,18 @@ object GitHubApi {
   ): EitherT[F, GitHubError, RefCommit] =
     for {
       githubWithRateLimit <- githubWithAbuseRateLimit(github).rightT
-      response            <- EitherT(
-                               processResponse(
-                                 githubWithRateLimit
-                                   .gitData
-                                   .createCommit(
-                                     gitHubRepo.org.org,
-                                     gitHubRepo.repo.repo,
-                                     commitMessage.commitMessage,
-                                     treeResultSha.treeResultSha,
-                                     List(parentCommitSha.commitSha),
-                                     author = none,
-                                     headers,
-                                   )
-                               )
+      response            <- sendRequest("creating the commit")(
+                               githubWithRateLimit
+                                 .gitData
+                                 .createCommit(
+                                   gitHubRepo.org.org,
+                                   gitHubRepo.repo.repo,
+                                   commitMessage.commitMessage,
+                                   treeResultSha.treeResultSha,
+                                   List(parentCommitSha.commitSha),
+                                   author = none,
+                                   headers,
+                                 )
                              )
     } yield response
 
@@ -360,23 +452,32 @@ object GitHubApi {
           )(sha => pureOf(sha).rightT[GitHubError])
         maybeBaseTreeCommit <- findBaseTreeCommit(github, commitInfo.gitHubRepo, commitSha, headers)
         maybeBaseTreeCommitSha = maybeBaseTreeCommit.map(_.tree.sha)
-        treeDataList <- createTreeDataList(github, commitInfo.gitHubRepo, baseDir, allFiles.toList, isText, headers)
-        treeResult   <- createTreeIncrementally(
-                          github,
-                          commitInfo.gitHubRepo,
-                          maybeBaseTreeCommitSha,
-                          treeDataList,
-                          treeBatchConfig,
-                          headers,
-                        )
-        refCommit    <- createCommit(
-                          github,
-                          commitInfo.gitHubRepo,
-                          commitInfo.commitMessage,
-                          Data.TreeResultSha.fromTreeResult(treeResult),
-                          parentCommitSha,
-                          headers,
-                        )
+        blobShasOnBranch <- EitherT.liftF(fetchBlobShas(github, commitInfo.gitHubRepo, parentCommitSha, headers))
+        treeDataList     <- createTreeDataList(
+                              github,
+                              commitInfo.gitHubRepo,
+                              baseDir,
+                              allFiles.toList,
+                              isText,
+                              blobShasOnBranch,
+                              headers,
+                            )
+        treeResult       <- createTreeIncrementally(
+                              github,
+                              commitInfo.gitHubRepo,
+                              maybeBaseTreeCommitSha,
+                              treeDataList,
+                              treeBatchConfig,
+                              headers,
+                            )
+        refCommit        <- createCommit(
+                              github,
+                              commitInfo.gitHubRepo,
+                              commitInfo.commitMessage,
+                              Data.TreeResultSha.fromTreeResult(treeResult),
+                              parentCommitSha,
+                              headers,
+                            )
       } yield Data.CommitSha(refCommit.sha).some
     }
 
@@ -393,7 +494,9 @@ object GitHubApi {
     forcePush: Boolean = false,
     treeBatchConfig: Data.TreeBatchConfig = defaultTreeBatchConfig,
   )(implicit githubConfig: GithubConfig): F[Either[GitHubError, Option[Ref]]] = (for {
-    github <- EitherT.rightT[F, GitHubError](GithubClient[F](client, gitHubRepoWithAuth.accessToken.map(_.accessToken)))
+    github <- EitherT.rightT[F, GitHubError](
+                GithubClient[F](withReadable422(client), gitHubRepoWithAuth.accessToken.map(_.accessToken))
+              )
     commitInfo = Data.CommitInfo(gitHubRepoWithAuth.gitHubRepo, branch, commitMessage)
     allFiles  <- EitherT(FileF.getAllFiles(allDirs.toVector))
                    .leftMap(GitHubError.fileHandling("getting all files to update commit dir"))
@@ -451,7 +554,7 @@ object GitHubApi {
   }
 
   @SuppressWarnings(Array("org.wartremover.warts.ImplicitParameter"))
-  def doesBranchExist[F[_]: Fx: Monad: Concurrent](
+  def doesBranchExist[F[_]: Fx: Monad: Temporal: Log](
     client: Client[F],
     gitHubRepoWithAuth: Data.GitHubRepoWithAuth,
     branch: Data.Branch,
@@ -461,10 +564,12 @@ object GitHubApi {
       HttpClient[F](client, githubConfig, new StaticAccessToken[F](gitHubRepoWithAuth.accessToken.map(_.accessToken)))
     (for {
       branchResponse <-
-        httpClient
-          .get[Branch](
-            s"repos/${gitHubRepoWithAuth.gitHubRepo.org.org}/${gitHubRepoWithAuth.gitHubRepo.repo.repo}/branches/${branch.branch}",
-          )
+        sendWithRetry(s"checking the '${branch.branch}' branch")(
+          httpClient
+            .get[Branch](
+              s"repos/${gitHubRepoWithAuth.gitHubRepo.org.org}/${gitHubRepoWithAuth.gitHubRepo.repo.repo}/branches/${branch.branch}",
+            )
+        )
           .rightT[GHError]
       result         <- branchResponse.result.eitherT[F]
     } yield result.name === branch.branch).getOrElse(false)

@@ -10,4 +10,10 @@
 > publishToGitHubPages
 > checkBatchedByMaxBytes
 
+# Publish again when the branch already has all the files of the site
+> setBranchFilesFromSite
+> resetFakeGitHub
+> publishToGitHubPages
+> checkNothingUploaded
+
 > stopFakeGitHub
