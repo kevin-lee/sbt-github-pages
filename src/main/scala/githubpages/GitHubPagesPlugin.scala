@@ -161,7 +161,6 @@ object GitHubPagesPlugin extends AutoPlugin {
     gitHubPagesCreateGitHubPagesBranchIfNotExist          := Def.uncached {
       val logger        = sLog.value
       val ghPagesBranch = gitHubPagesBranch.value
-      val currentBranch = gitHubPagesGetCurrentBranch.value
 
       val useGhToken = gitHubPagesUseGithubTokenForGitHubPagesBranchCreation.value
 
@@ -181,7 +180,6 @@ object GitHubPagesPlugin extends AutoPlugin {
             useGitHubToken = useGhToken,
             gitHubRepo = Data.GitHubRepo(Data.GitHubRepo.Org(orgName), Data.GitHubRepo.Repo(repoName)),
             gitHubPagesBranch = Data.GitHubPagesBranch(ghPagesBranch),
-            currentBranch = Data.Branch(currentBranch),
           )
           .fold(failWithMessage, identity)
       }
