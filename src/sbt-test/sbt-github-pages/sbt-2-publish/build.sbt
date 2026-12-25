@@ -8,6 +8,36 @@ lazy val setFaults                = taskKey[Unit]("Make the next tree requests f
 lazy val setRateLimit             = taskKey[Unit]("Make GitHub limit the next tree request and ask for a wait of 1 second")
 lazy val checkFaultsUsed          = taskKey[Unit]("Check that every fault was used")
 
+lazy val checkToken                = taskKey[Unit]("Check that every request has the token of the test")
+lazy val checkEnterpriseHeader     = taskKey[Unit]("Check that every request has the header set in gitHubPagesGitHubHeaders")
+lazy val checkCommitMessage        = taskKey[Unit]("Check the message of the commit request")
+lazy val checkForcePush            = taskKey[Unit]("Check that the branch update uses the value of gitHubPagesPublishForcePush")
+lazy val checkIgnoredByDefault     = taskKey[Unit]("Check that target, bin, output and the dot folders are not published")
+lazy val checkDotDirsPublished     = taskKey[Unit]("Check the published files with gitHubPagesIgnoreDotDirs := false")
+lazy val checkOnlyDocsIgnored      = taskKey[Unit]("Check the published files with gitHubPagesDirsToIgnore := Set(\"docs\")")
+lazy val checkNoJekyllNotPublished = taskKey[Unit]("Check the published files with gitHubPagesNoJekyll := false")
+
+lazy val publishError                = taskKey[Option[String]]("Run publishToGitHubPages and return its error message if it fails")
+lazy val checkFailsWithNothingToPush = taskKey[Unit]("Check that publishing an empty site folder fails")
+lazy val checkFailsWithoutSiteDir    = taskKey[Unit]("Check that publishing a site folder that does not exist fails")
+lazy val checkFailsWithoutToken      = taskKey[Unit]("Check that publishing without a GitHub token fails")
+lazy val checkFailsWithoutBranch     = taskKey[Unit]("Check that publishing to a branch that does not exist fails")
+
+/* The files of the site folder that are not in a sub-folder, with the .nojekyll that the plugin creates */
+val sitePages: Set[String] = Set("page-1.html", "page-2.html", "page-3.html", ".nojekyll")
+val siteDocs: Set[String]  = Set("docs/doc-1.html", "docs/doc-2.html")
+
+/* The only request of a publish that fails after the check of the branch */
+def branchCheck(branch: String): String = s"GET /repos/test-org/test-repo/branches/$branch"
+
+/** The error message of the task, or `None` if the task did not fail */
+def errorMessage(result: Result[Unit]): Option[String] =
+  result
+    .toEither
+    .left
+    .toOption
+    .map(incomplete => Incomplete.allExceptions(incomplete).map(_.toString).mkString("\n"))
+
 def failIfAny(failures: List[String]): Unit =
   if (failures.nonEmpty) sys.error(failures.mkString("\n", "\n", ""))
 
@@ -36,4 +66,57 @@ lazy val root = (project in file("."))
     checkFaultsUsed                       := Def.uncached(failIfAny(FakeGitHub.checkFaultsUsed())),
     checkBatchedByMaxBytes                :=
       Def.uncached(failIfAny(FakeGitHub.checkPublish(gitHubPagesSiteDir.value, 100, 1200, None))),
+    checkToken                            := Def.uncached(failIfAny(FakeGitHub.checkToken("test-token"))),
+    checkEnterpriseHeader                 := Def.uncached(failIfAny(FakeGitHub.checkHeader("X-Enterprise", "test-value"))),
+    checkCommitMessage                    := Def.uncached(failIfAny(FakeGitHub.checkCommitMessage("Publish the test site"))),
+    checkForcePush                        := Def.uncached(
+      failIfAny(FakeGitHub.checkForcePush(gitHubPagesPublishForcePush.value))
+    ),
+    checkIgnoredByDefault                 := Def.uncached(failIfAny(FakeGitHub.checkPublishedPaths(sitePages ++ siteDocs))),
+    checkDotDirsPublished                 := Def.uncached(
+      failIfAny(FakeGitHub.checkPublishedPaths(sitePages ++ siteDocs + ".cache/d.html"))
+    ),
+    checkOnlyDocsIgnored                  := Def.uncached(
+      failIfAny(
+        FakeGitHub.checkPublishedPaths(sitePages ++ Set("target/a.html", "bin/b.html", "output/c.html"))
+      )
+    ),
+    checkNoJekyllNotPublished             := Def.uncached(failIfAny(FakeGitHub.checkPublishedPaths(Set("index.html")))),
+    publishError                          := Def.uncached(errorMessage(publishToGitHubPages.result.value)),
+    checkFailsWithNothingToPush           := Def.uncached(
+      failIfAny(
+        FakeGitHub.checkFailure(
+          publishError.value,
+          List("There was nothing to push to gh-pages at test-org/test-repo"),
+          List(branchCheck("gh-pages")),
+        )
+      )
+    ),
+    checkFailsWithoutSiteDir              := Def.uncached(
+      failIfAny(
+        FakeGitHub.checkFailure(
+          publishError.value,
+          List("No files to commit in the dir at"),
+          List(branchCheck("gh-pages")),
+        )
+      )
+    ),
+    checkFailsWithoutToken                := Def.uncached(
+      failIfAny(
+        FakeGitHub.checkFailure(
+          publishError.value,
+          List("You must provide a GitHub token"),
+          List.empty[String],
+        )
+      )
+    ),
+    checkFailsWithoutBranch               := Def.uncached(
+      failIfAny(
+        FakeGitHub.checkFailure(
+          publishError.value,
+          List("no-such-branch", "does not exist"),
+          List(branchCheck("no-such-branch")),
+        )
+      )
+    ),
   )

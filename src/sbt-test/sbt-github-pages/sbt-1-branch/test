@@ -1,0 +1,39 @@
+# Create the test repository. No git command here must depend on the global Git configuration of the machine:
+# `--template=` copies no hooks, the commits are not signed, and core.hooksPath is a folder that does not exist.
+$ exec git init --template=
+$ exec git symbolic-ref HEAD refs/heads/feature/scripted-test
+$ exec git config commit.gpgsign false
+$ exec git config user.name scripted-test-user
+$ exec git config user.email scripted-test@test.test
+$ exec git config core.hooksPath no-hooks
+$ exec git add -f tracked.txt
+$ exec git commit -m "Add tracked.txt"
+
+# Create a local bare repository and use it as origin, so there is no network.
+$ exec git init --bare --template= origin.git
+$ exec git remote add origin ./origin.git
+
+# Guard: from here every `git commit` in the test repository fails, so that no step can run the real `gh auth setup-git`,
+# which changes ~/.gitconfig of the machine. gitHubPagesCreateGitHubPagesBranchIfNotExist runs `git rm -rf .` and
+# `git commit` before `gh`. Do not commit guard-hooks to the test repository, or `git rm` deletes the hook before the commit.
+$ exec chmod +x guard-hooks/pre-commit
+$ exec git config core.hooksPath guard-hooks
+-$ exec git commit --allow-empty -m "The guard must stop this commit"
+$ exists guard-hook-ran
+$ delete guard-hook-ran
+
+# origin has no gh-pages branch
+> checkBranchDoesNotExist
+
+# origin has the gh-pages branch
+$ exec git push origin HEAD:refs/heads/gh-pages
+> checkBranchExists
+
+# The current branch comes from GITHUB_HEAD_REF, GITHUB_REF_NAME or Git
+> checkCurrentBranch
+
+# Create nothing when the gh-pages branch exists. Run this only after checkBranchExists has passed.
+> rememberRepository
+> gitHubPagesCreateGitHubPagesBranchIfNotExist
+$ absent guard-hook-ran
+> checkRepositoryUnchanged

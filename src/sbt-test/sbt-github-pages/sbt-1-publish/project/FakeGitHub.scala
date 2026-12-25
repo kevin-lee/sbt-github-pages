@@ -5,6 +5,7 @@ import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
@@ -15,7 +16,14 @@ import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
   */
 object FakeGitHub {
 
-  final case class Recorded(method: String, path: String, body: String, responseSha: Option[String])
+  /** @param headers the request headers with the names in lower case */
+  final case class Recorded(
+    method: String,
+    path: String,
+    headers: Map[String, String],
+    body: String,
+    responseSha: Option[String],
+  )
 
   final case class TreeRequest(baseTree: Option[String], paths: List[String], bodyBytes: Int, responseSha: String)
 
@@ -117,6 +125,16 @@ object FakeGitHub {
     }
   }
 
+  private def requestHeaders(exchange: HttpExchange): Map[String, String] = {
+    val headers = exchange.getRequestHeaders
+    headers
+      .keySet
+      .toArray(new Array[String](0))
+      .toList
+      .map(name => name.toLowerCase(Locale.ENGLISH) -> String.join(", ", headers.get(name)))
+      .toMap
+  }
+
   private def respond(exchange: HttpExchange): Unit = {
     val method = exchange.getRequestMethod
     val path   = exchange.getRequestURI.getPath
@@ -149,7 +167,7 @@ object FakeGitHub {
       else
         (404, None, s"""{"message":"Not Found: $method $path"}""")
 
-    requests.add(Recorded(method, path, body, responseSha))
+    requests.add(Recorded(method, path, requestHeaders(exchange), body, responseSha))
 
     val bytes = json.getBytes(StandardCharsets.UTF_8)
     exchange.getResponseHeaders.add("Content-Type", "application/json")
@@ -269,6 +287,91 @@ object FakeGitHub {
       .map(r => s"Unexpected request: ${r.method} ${r.path}")
 
     chainFailures ++ sizeFailures ++ countFailures ++ otherFailures ++ notFound
+  }
+
+  private def requestNames(requests: List[Recorded]): List[String] = requests.map(r => s"${r.method} ${r.path}")
+
+  /** Checks that every recorded request has the token in the `Authorization` header.
+    * The failure does not show the value that the server got, because it could be a real token.
+    */
+  def checkToken(expectedToken: String): List[String] =
+    if (recorded.isEmpty) List("Expected requests with the token but the server got no request")
+    else
+      recorded.flatMap { r =>
+        r.headers.get("authorization") match {
+          case Some(value) if value.split(" ").toList.drop(1) == List(expectedToken) => None
+          case Some(_) =>
+            Some(s"${r.method} ${r.path}: expected the token of the test in the Authorization header but got another value")
+          case None =>
+            Some(s"${r.method} ${r.path}: expected the token of the test but got no Authorization header")
+        }
+      }
+
+  /** Checks that every recorded request has the given header. */
+  def checkHeader(name: String, expected: String): List[String] =
+    if (recorded.isEmpty) List(s"Expected requests with the header $name but the server got no request")
+    else
+      recorded.flatMap { r =>
+        val actual = r.headers.get(name.toLowerCase(Locale.ENGLISH))
+        if (actual == Some(expected)) None
+        else Some(s"${r.method} ${r.path}: expected the header $name with [$expected] but got $actual")
+      }
+
+  def checkCommitMessage(expected: String): List[String] = {
+    val messages = recorded
+      .filter(r => r.method == "POST" && r.path.endsWith("/git/commits"))
+      .map(r => parseJson(r.body).hcursor.downField("message").as[String].fold(err => sys.error(err.toString), identity))
+    if (messages == List(expected)) List.empty[String]
+    else List(s"Expected 1 commit with the message [$expected] but got ${messages.mkString("[", "], [", "]")}")
+  }
+
+  def checkForcePush(expected: Boolean): List[String] = {
+    val forces = recorded
+      .filter(r => r.method == "PATCH" && r.path.endsWith("/git/refs/heads/gh-pages"))
+      .map(r => parseJson(r.body).hcursor.downField("force").as[Boolean].fold(err => sys.error(err.toString), identity))
+    if (forces == List(expected)) List.empty[String]
+    else List(s"Expected 1 update of the branch head with force = $expected but got $forces")
+  }
+
+  /** Checks that the tree requests have these files and no other file. */
+  def checkPublishedPaths(expected: Set[String]): List[String] = {
+    val sent = treeRequests.flatMap(_.paths)
+    List(
+      (expected.toList.sorted.filterNot(path => sent.contains(path)), "Expected in the tree but not sent"),
+      (sent.sorted.filterNot(path => expected.contains(path)), "Not expected in the tree but sent"),
+      (sent.diff(sent.distinct).sorted, "Sent more than once"),
+    ).collect { case (paths, message) if paths.nonEmpty => s"$message: ${paths.mkString(", ")}" }
+  }
+
+  /** Checks one `publishToGitHubPages` run that must fail before it changes anything on GitHub.
+    *
+    * @param error the error message of the task, or `None` if the task did not fail
+    * @param expectedTexts the texts that the error message must have
+    * @param expectedRequests all the requests that the server must get. For example, "GET /repos/org/repo/branches/name"
+    */
+  def checkFailure(
+    error: Option[String],
+    expectedTexts: List[String],
+    expectedRequests: List[String],
+  ): List[String] = {
+    val messageFailures = error match {
+      case None =>
+        List(s"Expected publishToGitHubPages to fail with ${expectedTexts.mkString("[", "], [", "]")} but it succeeded")
+      case Some(message) =>
+        expectedTexts
+          .filterNot(text => message.contains(text))
+          .map(text => s"Expected an error message with [$text] but got [$message]")
+    }
+
+    val sent            = requestNames(recorded)
+    val requestFailures =
+      if (sent == expectedRequests) List.empty[String]
+      else
+        List(
+          s"Expected ${expectedRequests.mkString("the requests [", ", ", "]")} but the server got ${sent.mkString("[", ", ", "]")}"
+        )
+
+    messageFailures ++ requestFailures
   }
 
 }
