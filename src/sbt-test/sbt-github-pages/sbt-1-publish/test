@@ -32,4 +32,75 @@
 -> publishToGitHubPages
 > checkFaultsUsed
 
+# Every request has the token, the branch update uses the value of gitHubPagesPublishForcePush (default: false)
+# and the files in target, bin, output and the dot folders are not published.
+# `session clear` removes the settings of the steps above, so the next steps use the settings of build.sbt.
+> session clear
+$ mkdir site/target site/bin site/output site/.cache site/docs/target
+$ touch site/target/a.html site/bin/b.html site/output/c.html site/.cache/d.html site/docs/target/e.html
+> resetFakeGitHub
+> publishToGitHubPages
+> checkToken
+> checkForcePush
+> checkIgnoredByDefault
+
+# Publish with a header for GitHub Enterprise, a commit message and force push
+> 'set gitHubPagesGitHubHeaders := Map("X-Enterprise" -> "test-value")'
+> 'set gitHubPagesPublishCommitMessage := "Publish the test site"'
+> set gitHubPagesPublishForcePush := true
+> resetFakeGitHub
+> publishToGitHubPages
+> checkToken
+> checkEnterpriseHeader
+> checkCommitMessage
+> checkForcePush
+
+# Publish the dot folders too
+> session clear
+> set gitHubPagesIgnoreDotDirs := false
+> resetFakeGitHub
+> publishToGitHubPages
+> checkDotDirsPublished
+
+# Ignore only the folder docs (and the dot folders)
+> session clear
+> 'set gitHubPagesDirsToIgnore := Set("docs")'
+> resetFakeGitHub
+> publishToGitHubPages
+> checkOnlyDocsIgnored
+
+# Publish without .nojekyll. This needs another site folder, because the steps above have created site/.nojekyll.
+> session clear
+$ mkdir site-no-jekyll
+$ copy-file site/page-1.html site-no-jekyll/index.html
+> set gitHubPagesNoJekyll := false
+> 'set gitHubPagesSiteDir := baseDirectory.value / "site-no-jekyll"'
+> resetFakeGitHub
+> publishToGitHubPages
+> checkNoJekyllNotPublished
+$ absent site-no-jekyll/.nojekyll
+
+# Fail when the site folder is empty
+$ mkdir site-empty
+> 'set gitHubPagesSiteDir := baseDirectory.value / "site-empty"'
+> resetFakeGitHub
+> checkFailsWithNothingToPush
+
+# Fail when the site folder does not exist
+> 'set gitHubPagesSiteDir := baseDirectory.value / "no-such-site"'
+> resetFakeGitHub
+> checkFailsWithoutSiteDir
+
+# Fail when there is no GitHub token
+> session clear
+> set gitHubPagesGitHubToken := None
+> resetFakeGitHub
+> checkFailsWithoutToken
+
+# Fail when the GitHub Pages branch does not exist
+> session clear
+> 'set gitHubPagesBranch := "no-such-branch"'
+> resetFakeGitHub
+> checkFailsWithoutBranch
+
 > stopFakeGitHub

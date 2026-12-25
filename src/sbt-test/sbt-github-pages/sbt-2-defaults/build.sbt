@@ -6,6 +6,11 @@ def expect[A](name: String, actual: A, expected: A): Option[String] =
   if (actual == expected) None
   else Option(s"$name: expected [$expected] but got [$actual]")
 
+/** An environment variable can change the default value, so this skips the check when the variable is set. */
+def expectUnlessSet[A](envVar: String, name: String, actual: A, expected: A): Option[String] =
+  if (sys.env.contains(envVar)) None
+  else expect(name, actual, expected)
+
 lazy val root = (project in file("."))
   .enablePlugins(GitHubPagesPlugin)
   .settings(
@@ -38,6 +43,43 @@ lazy val root = (project in file("."))
         ),
         expect("gitHubPagesPublishRequestTimeout", gitHubPagesPublishRequestTimeout.value, 3.minutes),
         expect("gitHubPagesPublishMaxRateLimitWait", gitHubPagesPublishMaxRateLimitWait.value, 1.hour),
+        expect("DefaultGitHubPagesPublishRequestTimeout", DefaultGitHubPagesPublishRequestTimeout, 45.seconds),
+        expectUnlessSet(
+          "GITHUB_PAGES_PUBLISH_COMMIT_MESSAGE",
+          "gitHubPagesPublishCommitMessage",
+          gitHubPagesPublishCommitMessage.value,
+          "Updated gh-pages",
+        ),
+        expectUnlessSet(
+          "GITHUB_PAGES_PUBLISH_FORCE_PUSH",
+          "gitHubPagesPublishForcePush",
+          gitHubPagesPublishForcePush.value,
+          false,
+        ),
+        expectUnlessSet(
+          "GITHUB_ENT_BASE_URL",
+          "gitHubPagesGitHubBaseUrl",
+          gitHubPagesGitHubBaseUrl.value,
+          "https://api.github.com/",
+        ),
+        expectUnlessSet(
+          "GITHUB_ENT_AUTHORIZE_URL",
+          "gitHubPagesGitHubAuthorizeUrl",
+          gitHubPagesGitHubAuthorizeUrl.value,
+          "https://github.com/login/oauth/authorize?client_id=%s&redirect_uri=%s&scope=%s&state=%s",
+        ),
+        expectUnlessSet(
+          "GITHUB_ENT_ACCESS_TOKEN_URL",
+          "gitHubPagesGitHubAccessTokenUrl",
+          gitHubPagesGitHubAccessTokenUrl.value,
+          "https://github.com/login/oauth/access_token",
+        ),
+        expectUnlessSet(
+          "GITHUB_ENT_HEADERS",
+          "gitHubPagesGitHubHeaders",
+          gitHubPagesGitHubHeaders.value,
+          Map("User-Agent" -> "github4s"),
+        ),
         expect("gitHubPagesOrgName", gitHubPagesOrgName.value, "kevin-lee"),
         expect("gitHubPagesRepoName", gitHubPagesRepoName.value, "sbt-github-pages"),
         expect("gitHubPagesSiteDir", gitHubPagesSiteDir.value, baseDirectory.value / "site"),

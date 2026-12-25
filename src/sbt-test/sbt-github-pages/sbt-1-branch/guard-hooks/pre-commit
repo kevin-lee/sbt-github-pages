@@ -1,0 +1,7 @@
+#!/bin/sh
+# This hook always fails, so `git commit` always fails in the test repository.
+# If the check for the GitHub Pages branch is ever wrong, gitHubPagesCreateGitHubPagesBranchIfNotExist
+# stops here, before it runs `gh auth setup-git`, which changes ~/.gitconfig of the machine.
+touch guard-hook-ran
+echo "guard-hooks/pre-commit: no commit is allowed in the test repository" >&2
+exit 1
