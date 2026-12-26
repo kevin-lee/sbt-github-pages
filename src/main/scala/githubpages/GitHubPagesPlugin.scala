@@ -176,11 +176,13 @@ object GitHubPagesPlugin extends AutoPlugin {
     gitHubPagesPublishRequestTimeout                      := DefaultGitHubPagesPublishRequestTimeout,
     gitHubPagesPublishMaxRateLimitWait                    := GitHubApi.defaultMaxRateLimitWait.maxRateLimitWait,
     gitHubPagesBranchExists                               := Def.uncached {
-      val gitHubPagesBranchValue     = gitHubPagesBranch.value
-      import sys.process.*
-      val doesGitHubPagesBranchExist =
-        s"git ls-remote --exit-code --heads origin $gitHubPagesBranchValue >/dev/null 2>&1;".! === 0
-      doesGitHubPagesBranchExist
+      val ghPagesBranch = Data.GitHubPagesBranch(gitHubPagesBranch.value)
+      returnOrThrowMessageOnlyException(
+        GitHubPagesBranchChecker.exists(
+          runCommand = command => GitHubPagesBranchChecker.run(sys.process.Process(command)),
+          gitHubPagesBranch = ghPagesBranch,
+        )
+      )(identity)
     },
     gitHubPagesGetCurrentBranch                           := Def.uncached {
       import sys.process.*
