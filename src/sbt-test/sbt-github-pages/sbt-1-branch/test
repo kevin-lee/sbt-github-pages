@@ -26,7 +26,14 @@ $ delete guard-hook-ran
 $ exec git push origin HEAD:refs/heads/main
 > checkBranchDoesNotExist
 
-# Create the gh-pages branch when there are uncommitted changes, and keep the changes.
+# The end of these branch names is the same as gh-pages or refs/heads/gh-pages, but they are different branches.
+$ exec git push origin HEAD:refs/heads/docs/gh-pages
+$ exec git push origin HEAD:refs/heads/refs/heads/gh-pages
+> checkBranchDoesNotExist
+# `git push` also matches the end of a ref name, so gh-pages cannot be created when this branch exists.
+$ exec git push origin --delete refs/heads/refs/heads/gh-pages
+
+# Create the gh-pages branch when origin has docs/gh-pages and there are uncommitted changes, and keep the changes.
 # The log level `error` hides the info messages, but the task must still run its commands.
 $ copy-file build.sbt tracked.txt
 $ touch staged.txt
@@ -47,3 +54,10 @@ $ absent guard-hook-ran
 > gitHubPagesCreateGitHubPagesBranchIfNotExist
 $ absent guard-hook-ran
 > checkRepositoryUnchanged
+
+# Fail when Git cannot read origin, and do not try to create the branch
+$ exec git remote set-url origin ./missing.git
+-> gitHubPagesBranchExists
+-> gitHubPagesCreateGitHubPagesBranchIfNotExist
+> checkCannotReadOrigin
+$ absent guard-hook-ran
