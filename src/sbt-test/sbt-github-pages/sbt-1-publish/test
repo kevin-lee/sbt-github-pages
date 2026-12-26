@@ -69,6 +69,15 @@ $ touch site/target/a.html site/bin/b.html site/output/c.html site/.cache/d.html
 > publishToGitHubPages
 > checkOnlyDocsIgnored
 
+# Ignore the folders docs and Drafts when the names in the setting have upper-case letters.
+# The published files must be the same as in the step above, so site/Drafts/draft.html is not published.
+$ mkdir site/Drafts
+$ touch site/Drafts/draft.html
+> 'set gitHubPagesDirsToIgnore := Set("Docs", "Drafts")'
+> resetFakeGitHub
+> publishToGitHubPages
+> checkOnlyDocsIgnored
+
 # Publish without .nojekyll. This needs another site folder, because the steps above have created site/.nojekyll.
 > session clear
 $ mkdir site-no-jekyll

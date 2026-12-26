@@ -22,6 +22,14 @@ object GitHubPagesPluginSpec extends Properties {
     property("returnOrThrowMessageOnlyException returns the value of a Right", testReturnRight),
     property("returnOrThrowMessageOnlyException throws a MessageOnlyException for a Left", testThrowForLeft),
     example("buildDirFilter ignores the given names in any case and accepts the other dirs", testIgnoredDirNames),
+    /* #308: Ignore the case of the names in gitHubPagesDirsToIgnore { */
+    example("buildDirFilter ignores a dir when its name in the setting has upper-case letters", testUpperCaseNames),
+    property("buildDirFilter ignores a dir when the names differ only in case", testNamesDifferentInCase),
+    example(
+      "checkSiteDir fails with NoFilesToPublish when the files are only in a dir ignored with an upper-case name",
+      testCheckSiteDirOnlyUpperCaseIgnoredDir,
+    ),
+    /* } #308: Ignore the case of the names in gitHubPagesDirsToIgnore */
     example("buildDirFilter ignores dot dirs only when ignoreDotDirs is true", testDotDirs),
     /* #305: Check the site folder before publishing { */
     example("checkSiteDir accepts a site folder with a file", testCheckSiteDirWithFile),
@@ -62,13 +70,16 @@ object GitHubPagesPluginSpec extends Properties {
         Result.failure.log(s"Expected a MessageOnlyException but got the value $value")
     }
 
-  private def acceptedNames(ignoreDotDirs: Boolean)(names: List[String]): List[String] =
+  private def acceptedNamesWith(dirsToIgnore: Set[String], ignoreDotDirs: Boolean)(names: List[String]): List[String] =
     names.filter(name =>
-      GitHubPagesPlugin.buildDirFilter(Set("target", "bin"), ignoreDotDirs)(new File(new File("site"), name))
+      GitHubPagesPlugin.buildDirFilter(dirsToIgnore, ignoreDotDirs)(new File(new File("site"), name))
     )
 
+  private def acceptedNames(ignoreDotDirs: Boolean)(names: List[String]): List[String] =
+    acceptedNamesWith(Set("target", "bin"), ignoreDotDirs)(names)
+
   def testIgnoredDirNames: Result = {
-    val names    = List("target", "Target", "TARGET", "bin", "docs", "Docs", "my-target", "targets")
+    val names    = List("target", "Target", "TARGET", "bin", "BIN", "docs", "Docs", "my-target", "targets")
     val expected = List("docs", "Docs", "my-target", "targets")
     Result.all(
       List(true, false).map(ignoreDotDirs =>
@@ -76,6 +87,52 @@ object GitHubPagesPluginSpec extends Properties {
       )
     )
   }
+
+  /* #308: Ignore the case of the names in gitHubPagesDirsToIgnore { */
+
+  def testUpperCaseNames: Result = {
+    val names    = List("Drafts", "drafts", "DRAFTS", "target", "Target", "docs", "Draft", "My-Drafts")
+    val expected = List("docs", "Draft", "My-Drafts")
+    Result.all(
+      List(true, false).map(ignoreDotDirs =>
+        (acceptedNamesWith(Set("Drafts", "target"), ignoreDotDirs)(names) ==== expected)
+          .log(s"ignoreDotDirs: ${ignoreDotDirs.toString}")
+      )
+    )
+  }
+
+  def testNamesDifferentInCase: Property =
+    for {
+      name          <- Gen.string(Gen.alphaNum, Range.linear(1, 20)).log("name")
+      nameToIgnore  <- genInAnyCase(name).log("nameToIgnore")
+      dirName       <- genInAnyCase(name).log("dirName")
+      ignoreDotDirs <- Gen.boolean.log("ignoreDotDirs")
+    } yield acceptedNamesWith(Set(nameToIgnore), ignoreDotDirs)(List(dirName, s"${dirName}1")) ==== List(s"${dirName}1")
+
+  /** The name with each letter in upper case or lower case at random */
+  private def genInAnyCase(name: String): Gen[String] =
+    Gen
+      .list(Gen.boolean, Range.singleton(name.length))
+      .map(upperCases =>
+        name
+          .toList
+          .zip(upperCases)
+          .map { case (char, isUpperCase) => if (isUpperCase) char.toUpper else char.toLower }
+          .mkString
+      )
+
+  def testCheckSiteDirOnlyUpperCaseIgnoredDir: Result =
+    SbtIo.withTemporaryDirectory { siteDir =>
+      SbtIo.touch(new File(siteDir, "Drafts/a.html"))
+      GitHubPagesPlugin
+        .checkSiteDir[IO](
+          Data.SiteDir(siteDir),
+          GitHubPagesPlugin.buildDirFilter(Set("Drafts"), ignoreDotDirs = true),
+        )
+        .unsafeRunSync() ==== noFilesToPublish(siteDir)
+    }
+
+  /* } #308: Ignore the case of the names in gitHubPagesDirsToIgnore */
 
   def testDotDirs: Result = {
     val names = List(".github", ".Cache", "docs", "v1.0")

@@ -68,7 +68,7 @@ trait GitHubPagesKeys extends GitHubPagesKeysCompat {
 
   lazy val gitHubPagesDirsToIgnore: SettingKey[Set[String]] =
     settingKey[Set[String]](
-      s"A list of directory names to be ignored when committing to the GitHub Pages branch. (default: ${defaultDirNamesShouldBeIgnored
+      s"A list of directory names to be ignored when committing to the GitHub Pages branch. The case of the names does not matter, so target also ignores Target. (default: ${defaultDirNamesShouldBeIgnored
           .mkString("[", ",", "]")})"
     )
 
