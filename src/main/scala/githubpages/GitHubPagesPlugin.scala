@@ -116,12 +116,15 @@ object GitHubPagesPlugin extends AutoPlugin {
         } yield result
     }.value
 
-  @SuppressWarnings(Array("org.wartremover.warts.PlatformDefault"))
-  private[githubpages] def buildDirFilter(dirsToIgnore: Set[String], ignoreDotDirs: Boolean): File => Boolean =
+  /** Accepts the folders to publish. The case of the names in `dirsToIgnore` and of the folder names does not matter. */
+  private[githubpages] def buildDirFilter(dirsToIgnore: Set[String], ignoreDotDirs: Boolean): File => Boolean = {
+    def isIgnoredName(name: String): Boolean = dirsToIgnore.exists(_.equalsIgnoreCase(name))
+
     if (ignoreDotDirs)
-      (dir: File) => !(dirsToIgnore.contains(dir.getName.toLowerCase) || dir.getName.startsWith("."))
+      (dir: File) => !(isIgnoredName(dir.getName) || dir.getName.startsWith("."))
     else
-      (dir: File) => !dirsToIgnore.contains(dir.getName.toLowerCase)
+      (dir: File) => !isIgnoredName(dir.getName)
+  }
 
   private def noJekyllFile(siteDir: Data.SiteDir): File = siteDir.siteDir / ".nojekyll"
 
