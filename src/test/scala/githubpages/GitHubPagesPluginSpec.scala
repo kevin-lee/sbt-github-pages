@@ -44,6 +44,13 @@ object GitHubPagesPluginSpec extends Properties {
       testCheckSiteDirOnlyIgnoredDirs,
     ),
     /* } #305: Check the site folder before publishing */
+    /* #317: Publish a site folder that has an ignored name { */
+    example("checkSiteDir accepts a site folder that has an ignored name", testCheckSiteDirIgnoredName),
+    example(
+      "checkSiteDir fails with NoFilesToPublish when a site folder with an ignored name has files only in ignored folders",
+      testCheckSiteDirIgnoredNameOnlyIgnoredDirs,
+    ),
+    /* } #317: Publish a site folder that has an ignored name */
     /* #311: Check the org name and the repo name before publishing { */
     property("checkGitHubRepo accepts an org name and a repo name", testCheckGitHubRepo),
     property("checkGitHubRepo fails with GitHubRepoNotSet when a name is empty or blank", testCheckGitHubRepoBlank),
@@ -205,6 +212,30 @@ object GitHubPagesPluginSpec extends Properties {
     checkSiteDirWith(List(".nojekyll", "target/a.html", "docs/bin/b.html", ".cache/c.html"))(noFilesToPublish)
 
   /* } #305: Check the site folder before publishing */
+
+  /* #317: Publish a site folder that has an ignored name { */
+
+  /** Checks a site folder that has only the given file, once for each name that the filter ignores.
+    * The name `.` is the one of `file(".")`.
+    */
+  private def checkSiteDirWithIgnoredNames(path: String)(expected: File => Either[GitHubError, Unit]): Result =
+    Result.all(
+      List("target", "Bin", ".site", ".").map(name =>
+        SbtIo.withTemporaryDirectory { dir =>
+          val siteDir = new File(dir, name)
+          SbtIo.touch(new File(siteDir, path))
+          (checkSiteDir(siteDir) ==== expected(siteDir)).log(s"name: $name")
+        }
+      )
+    )
+
+  def testCheckSiteDirIgnoredName: Result =
+    checkSiteDirWithIgnoredNames("index.html")(_ => Right(()))
+
+  def testCheckSiteDirIgnoredNameOnlyIgnoredDirs: Result =
+    checkSiteDirWithIgnoredNames("target/a.html")(noFilesToPublish)
+
+  /* } #317: Publish a site folder that has an ignored name */
 
   /* #311: Check the org name and the repo name before publishing { */
 

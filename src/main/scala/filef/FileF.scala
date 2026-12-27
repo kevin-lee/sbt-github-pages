@@ -71,6 +71,9 @@ object FileF {
       .catchNonFatal(FileError.fromNonFatal)
       .map(_.flatMap(identity))
 
+  /** Returns `rootDir` and all the folders below it that `dirFilter` accepts.
+    * `dirFilter` does not apply to `rootDir`, and a folder in a rejected folder is not returned.
+    */
   def getAllDirsRecursively[F[_]: Fx: Monad](
     rootDir: File,
     dirFilter: File => Boolean
@@ -85,10 +88,14 @@ object FileF {
         case Vector() =>
           acc.asRight[FileError]
         case dir +: restDirs =>
-          if (dir.isDirectory && dirFilter(dir) && !acc.exists(_.getCanonicalPath === dir.getCanonicalPath))
+          if (dir.isDirectory && !acc.exists(_.getCanonicalPath === dir.getCanonicalPath))
             listFiles(dir) match {
               case Right(files) =>
-                getAllSubDirs(restDirs ++ files, dirFilter, acc :+ dir)
+                getAllSubDirs(
+                  restDirs ++ files.filter(file => file.isDirectory && dirFilter(file)),
+                  dirFilter,
+                  acc :+ dir
+                )
               case Left(fileError) =>
                 fileError.asLeft[Vector[File]]
             }
