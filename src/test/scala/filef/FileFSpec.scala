@@ -69,6 +69,20 @@ object FileFSpec extends Properties {
     example("FileF.getFiles fails with NotDirectory when a dir is a file", testGetFilesNotDirectory),
     example("FileF.getFiles fails with Unknown when the fileFilter raises an exception", testGetFilesFilterFails),
     /* } #312: Name the folder that cannot be read */
+    /* #317: Do not apply the dirFilter to the root dir { */
+    example(
+      "FileF.getAllDirsRecursively returns the root dir when the dirFilter rejects every dir",
+      testGetAllDirsRecursivelyRejectedRootDir,
+    ),
+    example(
+      "FileF.getAllDirsRecursively applies the dirFilter to a sub dir with the same name as the root dir",
+      testGetAllDirsRecursivelySubDirNamedAsRootDir,
+    ),
+    example(
+      "FileF.getAllDirsRecursively does not call the dirFilter for a file",
+      testGetAllDirsRecursivelyFilterOnlyDirs
+    ),
+    /* } #317: Do not apply the dirFilter to the root dir */
   )
 
   private def canonicalPaths(files: Vector[File]): Set[String] = files.map(_.getCanonicalPath).toSet
@@ -203,6 +217,7 @@ object FileFSpec extends Properties {
 
   def testGetAllDirsRecursivelyFilterFails: Result =
     SbtIo.withTemporaryDirectory { dir =>
+      SbtIo.createDirectory(new File(dir, "sub"))
       FileF.getAllDirsRecursively[IO](dir, _ => sys.error("The filter failed")).unsafeRunSync().matchPattern {
         case Left(FileError.Unknown(err)) if err.getMessage.contains("The filter failed") =>
       }
@@ -335,5 +350,38 @@ object FileFSpec extends Properties {
     }
 
   /* } #312: Name the folder that cannot be read */
+
+  /* #317: Do not apply the dirFilter to the root dir { */
+
+  def testGetAllDirsRecursivelyRejectedRootDir: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      SbtIo.createDirectory(new File(dir, "sub"))
+      FileF.getAllDirsRecursively[IO](dir, _ => false).unsafeRunSync() ==== Right(Vector(dir))
+    }
+
+  def testGetAllDirsRecursivelySubDirNamedAsRootDir: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val rootDir = new File(dir, "output")
+      val docs    = new File(rootDir, "docs")
+      SbtIo.createDirectory(new File(rootDir, "output"))
+      SbtIo.createDirectory(new File(docs, "output"))
+      FileF.getAllDirsRecursively[IO](rootDir, _.getName =!= "output").unsafeRunSync() ====
+        Right(Vector(rootDir, docs))
+    }
+
+  def testGetAllDirsRecursivelyFilterOnlyDirs: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val subDir = new File(dir, "sub")
+      SbtIo.createDirectory(subDir)
+      SbtIo.touch(new File(dir, "one.txt"))
+      FileF
+        .getAllDirsRecursively[IO](
+          dir,
+          file => if (file.isDirectory) true else sys.error(s"The filter got the file ${file.getName}")
+        )
+        .unsafeRunSync() ==== Right(Vector(dir, subDir))
+    }
+
+  /* } #317: Do not apply the dirFilter to the root dir */
 
 }

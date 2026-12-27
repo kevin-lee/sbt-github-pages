@@ -103,6 +103,21 @@ $ absent site-no-jekyll/.nojekyll
 > publishToGitHubPages
 > checkBytesPublished
 
+# Publish a site folder that has an ignored name (output) or a name that starts with a dot (.site).
+# The folders inside it that have an ignored name are still not published.
+> session clear
+$ mkdir output/docs output/output output/.cache .site/docs .site/target
+$ touch output/index.html output/docs/a.html output/output/b.html output/.cache/c.html
+$ touch .site/index.html .site/docs/a.html .site/target/b.html
+> 'set gitHubPagesSiteDir := baseDirectory.value / "output"'
+> resetFakeGitHub
+> publishToGitHubPages
+> checkIgnoredSiteDirName
+> 'set gitHubPagesSiteDir := baseDirectory.value / ".site"'
+> resetFakeGitHub
+> publishToGitHubPages
+> checkIgnoredSiteDirName
+
 # Fail when the site folder is empty
 > session clear
 > set gitHubPagesNoJekyll := false

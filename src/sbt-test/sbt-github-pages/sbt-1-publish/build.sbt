@@ -18,6 +18,8 @@ lazy val checkIgnoredByDefault     = taskKey[Unit]("Check that target, bin, outp
 lazy val checkDotDirsPublished     = taskKey[Unit]("Check the published files with gitHubPagesIgnoreDotDirs := false")
 lazy val checkOnlyDocsIgnored      = taskKey[Unit]("Check the published files with gitHubPagesDirsToIgnore := Set(\"docs\")")
 lazy val checkNoJekyllNotPublished = taskKey[Unit]("Check the published files with gitHubPagesNoJekyll := false")
+lazy val checkIgnoredSiteDirName   =
+  taskKey[Unit]("Check the published files of a site folder that has an ignored name")
 lazy val checkBytesPublished       = taskKey[Unit]("Check that the published files have the same bytes as the files of the site")
 
 lazy val publishError                = taskKey[Option[String]]("Run publishToGitHubPages and return its error message if it fails")
@@ -92,6 +94,8 @@ lazy val root = (project in file("."))
         FakeGitHub.checkPublishedPaths(sitePages ++ Set("target/a.html", "bin/b.html", "output/c.html"))
       ),
     checkNoJekyllNotPublished             := failIfAny(FakeGitHub.checkPublishedPaths(Set("index.html"))),
+    checkIgnoredSiteDirName               :=
+      failIfAny(FakeGitHub.checkPublishedPaths(Set("index.html", ".nojekyll", "docs/a.html"))),
     checkBytesPublished                   :=
       failIfAny(FakeGitHub.checkPublishedBytes(gitHubPagesSiteDir.value, Set("latin1.html", "utf16.txt"))),
     publishError                          := errorMessage(publishToGitHubPages.result.value),
