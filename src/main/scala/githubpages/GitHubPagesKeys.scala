@@ -143,7 +143,9 @@ trait GitHubPagesKeys extends GitHubPagesKeysCompat {
   lazy val gitHubPagesBranchExists: TaskKey[Boolean] =
     taskKey[Boolean](
       "A task to check whether the GitHub Pages branch (gitHubPagesBranch.value) exists in origin or not. " +
-        "It fails when Git cannot read origin."
+        "Git uses the login from gh (GitHub CLI) first, for example the one of GITHUB_TOKEN. " +
+        "If that fails, Git uses the login of the user's own Git configuration. " +
+        "It fails when Git cannot read origin with either of them."
     )
 
   lazy val gitHubPagesGetCurrentBranch: TaskKey[String]                =
