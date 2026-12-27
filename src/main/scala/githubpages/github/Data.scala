@@ -113,11 +113,15 @@ object Data {
   /** The longest time that one request waits in total when GitHub limits the requests (`403` or `429`). */
   final case class MaxRateLimitWait(maxRateLimitWait: FiniteDuration) extends AnyVal
 
+  /* `regionMatches` ignores the case in the same way on every machine. `toLowerCase` depends on the default locale. */
+  private def endsWithIgnoreCase(name: String, suffix: String): Boolean =
+    name.regionMatches(true, name.length - suffix.length, suffix, 0, suffix.length)
+
+  /** Accepts a small enough file with an accepted extension. The case of the extension does not matter. */
   final case class IsText(blobConfig: BlobConfig) extends ((File, Array[Byte]) => Boolean) {
 
-    @SuppressWarnings(Array("org.wartremover.warts.PlatformDefault"))
     override def apply(file: File, bytes: Array[Byte]): Boolean =
-      blobConfig.acceptedExtensions.exists(extension => file.getName.toLowerCase.endsWith(extension)) &&
+      blobConfig.acceptedExtensions.exists(extension => endsWithIgnoreCase(file.getName, extension)) &&
         bytes.length < blobConfig.maxLength
 
     override lazy val toString: String =
