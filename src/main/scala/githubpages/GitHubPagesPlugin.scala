@@ -152,11 +152,9 @@ object GitHubPagesPlugin extends AutoPlugin {
     } yield ()).value
 
   override lazy val globalSettings: Seq[Def.Setting[?]] = Seq(
-    gitHubPagesBranch               := "gh-pages",
-    gitHubPagesNoJekyll             := true,
-    gitHubPagesPublishCommitMessage :=
-      GitHubPagesEnv.commitMessage(sys.env, Data.GitHubPagesBranch(gitHubPagesBranch.value)),
-    gitHubPagesPublishForcePush     := GitHubPagesEnv.forcePush(sys.env)
+    gitHubPagesBranch           := "gh-pages",
+    gitHubPagesNoJekyll         := true,
+    gitHubPagesPublishForcePush := GitHubPagesEnv.forcePush(sys.env)
   )
 
   override lazy val projectSettings: Seq[Def.Setting[?]] = Seq(
@@ -173,6 +171,13 @@ object GitHubPagesPlugin extends AutoPlugin {
     gitHubPagesPublishTreeBatchMaxBytes                   := GitHubApi.defaultTreeBatchMaxBytes,
     gitHubPagesOrgName                                    := gitRemoteInfo._1,
     gitHubPagesRepoName                                   := gitRemoteInfo._2,
+    /* The default is here, not in globalSettings, so that it uses the gitHubPagesBranch of the project.
+     * A project setting hides the value set in ThisBuild or Global, so this uses that value first if there is one.
+     */
+    gitHubPagesPublishCommitMessage                       := (ThisBuild / gitHubPagesPublishCommitMessage)
+      .?
+      .value
+      .getOrElse(GitHubPagesEnv.commitMessage(sys.env, Data.GitHubPagesBranch(gitHubPagesBranch.value))),
     gitHubPagesPublishRequestTimeout                      := DefaultGitHubPagesPublishRequestTimeout,
     gitHubPagesPublishMaxRateLimitWait                    := GitHubApi.defaultMaxRateLimitWait.maxRateLimitWait,
     gitHubPagesBranchExists                               := Def.uncached {

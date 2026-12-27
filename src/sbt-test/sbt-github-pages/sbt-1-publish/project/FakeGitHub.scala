@@ -89,6 +89,13 @@ object FakeGitHub {
 
   private val someUrl = "http://127.0.0.1/some-url"
 
+  /* The branches that exist on the server */
+  private val branches = List("gh-pages", "docs")
+
+  /** The branch at the end of the path, after the prefix, if the branch exists */
+  private def branchIn(path: String, prefix: String): Option[String] =
+    branches.find(branch => path.endsWith(s"$prefix/$branch"))
+
   private def refJson(branch: String, sha: String): String =
     s"""{"ref":"refs/heads/$branch","node_id":"node-id","url":"$someUrl","object":{"type":"commit","sha":"$sha","url":"$someUrl"}}"""
 
@@ -141,11 +148,14 @@ object FakeGitHub {
     val body   = new String(exchange.getRequestBody.readAllBytes(), StandardCharsets.UTF_8)
     val n      = counter.incrementAndGet()
 
+    val branch    = branchIn(path, "/branches")
+    val refBranch = branchIn(path, "/git/refs/heads")
+
     val (status, responseSha, json) =
-      if (method == "GET" && path.endsWith("/branches/gh-pages"))
-        (200, None, s"""{"name":"gh-pages","commit":{"sha":"$headSha","url":"$someUrl"}}""")
-      else if (method == "GET" && path.endsWith("/git/refs/heads/gh-pages"))
-        (200, None, refJson("gh-pages", headSha))
+      if (method == "GET" && branch.nonEmpty)
+        (200, None, s"""{"name":"${branch.mkString}","commit":{"sha":"$headSha","url":"$someUrl"}}""")
+      else if (method == "GET" && refBranch.nonEmpty)
+        (200, None, refJson(refBranch.mkString, headSha))
       else if (method == "GET" && path.endsWith(s"/git/trees/$headSha"))
         (200, None, branchTreeJson)
       else if (method == "POST" && path.endsWith("/git/blobs")) {
@@ -162,8 +172,8 @@ object FakeGitHub {
           s"""{"sha":"$sha","url":"$someUrl","author":$authorJson,"committer":$authorJson,"message":"m",""" +
             s""""tree":{"sha":"x","url":"$someUrl"},"parents":[]}""",
         )
-      } else if (method == "PATCH" && path.endsWith("/git/refs/heads/gh-pages"))
-        (200, None, refJson("gh-pages", "updated"))
+      } else if (method == "PATCH" && refBranch.nonEmpty)
+        (200, None, refJson(refBranch.mkString, "updated"))
       else
         (404, None, s"""{"message":"Not Found: $method $path"}""")
 
@@ -323,6 +333,13 @@ object FakeGitHub {
       .map(r => parseJson(r.body).hcursor.downField("message").as[String].fold(err => sys.error(err.toString), identity))
     if (messages == List(expected)) List.empty[String]
     else List(s"Expected 1 commit with the message [$expected] but got ${messages.mkString("[", "], [", "]")}")
+  }
+
+  /** Checks that the server got exactly one update of a branch head, and that it was this branch. */
+  def checkUpdatedBranch(expected: String): List[String] = {
+    val updated = recorded.filter(_.method == "PATCH").map(_.path)
+    if (updated.size == 1 && updated.forall(_.endsWith(s"/git/refs/heads/$expected"))) List.empty[String]
+    else List(s"Expected 1 update of the branch $expected but got ${updated.mkString("[", ", ", "]")}")
   }
 
   def checkForcePush(expected: Boolean): List[String] = {

@@ -55,6 +55,13 @@ $ touch site/target/a.html site/bin/b.html site/output/c.html site/.cache/d.html
 > checkCommitMessage
 > checkForcePush
 
+# Publish to the branch that the project sets. The default commit message has the name of this branch.
+> session clear
+> 'set gitHubPagesBranch := "docs"'
+> resetFakeGitHub
+> publishToGitHubPages
+> checkDefaultMessageForDocs
+
 # Publish the dot folders too
 > session clear
 > set gitHubPagesIgnoreDotDirs := false

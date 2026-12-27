@@ -1,5 +1,10 @@
 lazy val check = taskKey[Unit]("Check GitHubPagesPlugin's default settings under sbt 1")
 
+lazy val checkCommitMessage = inputKey[Unit]("Check that gitHubPagesPublishCommitMessage is the given message")
+
+lazy val checkDefaultCommitMessage =
+  inputKey[Unit]("Check that the default value of gitHubPagesPublishCommitMessage is the given message")
+
 def expect[A](name: String, actual: A, expected: A): Option[String] =
   if (actual == expected) None
   else Option(s"$name: expected [$expected] but got [$actual]")
@@ -8,6 +13,9 @@ def expect[A](name: String, actual: A, expected: A): Option[String] =
 def expectUnlessSet[A](envVar: String, name: String, actual: A, expected: A): Option[String] =
   if (sys.env.contains(envVar)) None
   else expect(name, actual, expected)
+
+def failIfAny(failures: Iterable[String]): Unit =
+  if (failures.nonEmpty) sys.error(failures.mkString("\n"))
 
 lazy val root = (project in file("."))
   .enablePlugins(GitHubPagesPlugin)
@@ -81,6 +89,21 @@ lazy val root = (project in file("."))
         expect("gitHubPagesSiteDir", gitHubPagesSiteDir.value, baseDirectory.value / "site"),
       ).flatten
 
-      if (failures.nonEmpty) sys.error(failures.mkString("\n"))
+      failIfAny(failures)
+    },
+    checkCommitMessage               := {
+      val expected = Def.spaceDelimited("<message>").parsed.mkString(" ")
+      failIfAny(expect("gitHubPagesPublishCommitMessage", gitHubPagesPublishCommitMessage.value, expected))
+    },
+    checkDefaultCommitMessage        := {
+      val expected = Def.spaceDelimited("<message>").parsed.mkString(" ")
+      failIfAny(
+        expectUnlessSet(
+          "GITHUB_PAGES_PUBLISH_COMMIT_MESSAGE",
+          "gitHubPagesPublishCommitMessage",
+          gitHubPagesPublishCommitMessage.value,
+          expected,
+        )
+      )
     },
   )
