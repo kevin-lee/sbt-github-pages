@@ -3,6 +3,7 @@ package githubpages
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import effectie.instances.ce3.fx.ioFx
+import filef.FileError
 import githubpages.github.{Data, GitHubError}
 import hedgehog.*
 import hedgehog.runner.*
@@ -11,6 +12,7 @@ import hedgehog.runner.*
 import _root_.sbt.io.IO as SbtIo
 
 import java.io.File
+import java.nio.file.{Files, Paths}
 import scala.util.{Failure, Success, Try}
 
 /** @author Kevin Lee
@@ -55,6 +57,10 @@ object GitHubPagesPluginSpec extends Properties {
     property("checkGitHubRepo accepts an org name and a repo name", testCheckGitHubRepo),
     property("checkGitHubRepo fails with GitHubRepoNotSet when a name is empty or blank", testCheckGitHubRepoBlank),
     /* } #311: Check the org name and the repo name before publishing */
+    /* #332: Fail when there is a broken link { */
+    example("checkSiteDir fails with BrokenLink when the site has a broken link", testCheckSiteDirBrokenLink),
+    example("checkSiteDir accepts a broken link that has an ignored name", testCheckSiteDirIgnoredBrokenLinks),
+    /* } #332: Fail when there is a broken link */
   )
 
   def testReturnRight: Property =
@@ -264,5 +270,29 @@ object GitHubPagesPluginSpec extends Properties {
     )
 
   /* } #311: Check the org name and the repo name before publishing */
+
+  /* #332: Fail when there is a broken link { */
+
+  /** Checks a site folder that has index.html and broken links with the given names */
+  private def checkSiteDirWithBrokenLinks(names: List[String])(expected: File => Either[GitHubError, Unit]): Result =
+    SbtIo.withTemporaryDirectory { siteDir =>
+      SbtIo.touch(new File(siteDir, "index.html"))
+      names.foreach(name => Files.createSymbolicLink(new File(siteDir, name).toPath, Paths.get("no-such-file")))
+      checkSiteDir(siteDir) ==== expected(siteDir)
+    }
+
+  def testCheckSiteDirBrokenLink: Result =
+    checkSiteDirWithBrokenLinks(List("page.html"))(siteDir =>
+      Left(
+        GitHubError.fileHandling("getting the folders to publish")(
+          FileError.brokenLink(new File(siteDir, "page.html"))
+        )
+      )
+    )
+
+  def testCheckSiteDirIgnoredBrokenLinks: Result =
+    checkSiteDirWithBrokenLinks(List(".#index.html", "Target"))(_ => Right(()))
+
+  /* } #332: Fail when there is a broken link */
 
 }

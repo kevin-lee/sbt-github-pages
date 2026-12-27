@@ -185,6 +185,20 @@ $ exec chmod 444 site-not-enterable/docs/private
 $ absent site-not-enterable/.nojekyll
 $ exec chmod 755 site-not-enterable/docs/private
 
+# Fail when a folder in the site folder has a broken symbolic link, and name the link
+$ mkdir site-broken-link/docs
+$ touch site-broken-link/index.html
+$ exec ln -s no-such-file.html site-broken-link/docs/page.html
+> 'set gitHubPagesSiteDir := baseDirectory.value / "site-broken-link"'
+> resetFakeGitHub
+> checkFailsWithBrokenLink
+$ absent site-broken-link/.nojekyll
+
+# Publish when the name of the broken link is ignored
+> 'set gitHubPagesDirsToIgnore := Set("page.html")'
+> resetFakeGitHub
+> publishToGitHubPages
+
 # Fail when there is no GitHub token
 > session clear
 > set gitHubPagesGitHubToken := None
