@@ -19,6 +19,7 @@ object FileErrorSpec extends Properties {
     example("FileError.render(Unknown) reports an unknown NonFatal Throwable", testRenderUnknown),
     example("FileError.render(NotDirectory) names the file", testRenderNotDirectory),
     example("FileError.render(DirNotReadable) names the folder in one line", testRenderDirNotReadable),
+    example("FileError.render(BrokenLink) names the link and says how to fix it", testRenderBrokenLink),
     example("FileError.render(AccessDenied) names the path in one line", testRenderAccessDenied),
     example("FileError.render(NotInBaseDir) names the file and the baseDir", testRenderNotInBaseDir),
   )
@@ -82,6 +83,13 @@ object FileErrorSpec extends Properties {
     FileError.render(FileError.accessDenied(file)) ====
       s"The access to ${file.getAbsolutePath} is denied. Check the permissions of the folder that contains it. " +
       "If it is a symbolic link, also check the permissions of the folders in the path of its target."
+  }
+
+  def testRenderBrokenLink: Result = {
+    val link = new File("site/page.html")
+    FileError.render(FileError.brokenLink(link)) ====
+      s"The symbolic link ${link.getAbsolutePath} is broken. Its target does not exist, or the link is in a link loop. " +
+      "Fix the link or remove it."
   }
 
   def testRenderNotInBaseDir: Result = {

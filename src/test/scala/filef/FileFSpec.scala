@@ -11,7 +11,7 @@ import _root_.sbt.io.IO as SbtIo
 
 import java.io.File
 import java.nio.charset.StandardCharsets
-import java.nio.file.Files
+import java.nio.file.{Files, Paths}
 import java.nio.file.attribute.PosixFilePermissions
 
 /** @author Kevin Lee
@@ -85,10 +85,7 @@ object FileFSpec extends Properties {
     /* } #317: Do not apply the dirFilter to the root dir */
     /* #325: Fail when access to a file or a folder is denied { */
     example("FileF.getFiles ignores a broken link, a link loop and a named pipe", testGetFilesIgnoresOtherPaths),
-    example(
-      "FileF.getAllDirsRecursively ignores a broken link, a link loop and a named pipe",
-      testGetAllDirsRecursivelyIgnoresOtherPaths,
-    ),
+    example("FileF.getAllDirsRecursively ignores a named pipe", testGetAllDirsRecursivelyIgnoresNamedPipe),
     example(
       "FileF.getAllDirsRecursively accepts an empty dir that cannot be entered",
       testGetAllDirsRecursivelyEmptyDirNotEnterable,
@@ -112,6 +109,28 @@ object FileFSpec extends Properties {
       testGetFilesLinkIntoDirNotEnterable,
     ),
     /* } #325: Fail when access to a file or a folder is denied */
+    /* #332: Fail when there is a broken link or a link loop { */
+    example(
+      "FileF.getAllDirsRecursively fails with BrokenLink for a broken link, a link loop and a link through a file",
+      testGetAllDirsRecursivelyBrokenLink,
+    ),
+    example(
+      "FileF.getAllDirsRecursively fails with BrokenLink for a broken link in a sub dir",
+      testGetAllDirsRecursivelyBrokenLinkInSubDir,
+    ),
+    example(
+      "FileF.getAllDirsRecursively ignores a broken link and a link loop that the dirFilter rejects",
+      testGetAllDirsRecursivelyRejectedBrokenLinks,
+    ),
+    example(
+      "FileF.getAllDirsRecursively does not check the links in a dir that the dirFilter rejects",
+      testGetAllDirsRecursivelyBrokenLinkInRejectedDir,
+    ),
+    example(
+      "FileF.getAllDirsRecursively accepts a link to a file, a dir and a device",
+      testGetAllDirsRecursivelyWorkingLinks,
+    ),
+    /* } #332: Fail when there is a broken link or a link loop */
   )
 
   private def canonicalPaths(files: Vector[File]): Set[String] = files.map(_.getCanonicalPath).toSet
@@ -425,15 +444,21 @@ object FileFSpec extends Properties {
   /** The permissions of a dir that can be listed but not entered */
   private val listOnly: String = "r--r--r--"
 
-  /** Creates a broken link, a link loop and a named pipe in the dir. None of them is a file or a dir. */
-  private def createOtherPaths(dir: File): Unit = {
-    val loop     = new File(dir, "loop").toPath
-    List(
-      new File(dir, "broken-link").toPath -> new File(dir, "no-such-file").toPath,
-      loop                                -> loop,
-    ).foreach { case (link, target) => Files.createSymbolicLink(link, target) }
+  /** Creates a link in the dir and returns it. The target is relative to the dir. */
+  private def createLink(dir: File, name: String, target: String): File =
+    Files.createSymbolicLink(new File(dir, name).toPath, Paths.get(target)).toFile
+
+  private def createNamedPipe(dir: File): Unit = {
     val exitCode = scala.sys.process.Process(List("mkfifo", new File(dir, "pipe").getPath)).!
     if (exitCode === 0) () else sys.error(s"mkfifo failed with the exit code ${exitCode.toString}")
+  }
+
+  /** Creates a broken link, a link loop and a named pipe in the dir. None of them is a file or a dir. */
+  private def createOtherPaths(dir: File): Unit = {
+    List("broken-link" -> "no-such-file", "loop" -> "loop").foreach {
+      case (name, target) => createLink(dir, name, target)
+    }
+    createNamedPipe(dir)
   }
 
   def testGetFilesIgnoresOtherPaths: Result =
@@ -444,11 +469,11 @@ object FileFSpec extends Properties {
       FileF.getFiles[IO](Vector(dir), _ => true).unsafeRunSync() ==== Right(Vector(file))
     }
 
-  def testGetAllDirsRecursivelyIgnoresOtherPaths: Result =
+  def testGetAllDirsRecursivelyIgnoresNamedPipe: Result =
     SbtIo.withTemporaryDirectory { dir =>
       val subDir = new File(dir, "sub")
       SbtIo.createDirectory(subDir)
-      createOtherPaths(dir)
+      createNamedPipe(dir)
       FileF.getAllDirsRecursively[IO](dir, _ => true).unsafeRunSync() ==== Right(Vector(dir, subDir))
     }
 
@@ -526,5 +551,57 @@ object FileFSpec extends Properties {
     }
 
   /* } #325: Fail when access to a file or a folder is denied */
+
+  /* #332: Fail when there is a broken link or a link loop { */
+
+  def testGetAllDirsRecursivelyBrokenLink: Result =
+    Result.all(
+      List("no-such-file", "page.html", "index.html/page.html").map(target =>
+        SbtIo.withTemporaryDirectory { dir =>
+          SbtIo.write(new File(dir, "index.html"), "1")
+          val link = createLink(dir, "page.html", target)
+          (FileF.getAllDirsRecursively[IO](dir, _ => true).unsafeRunSync() ==== Left(FileError.brokenLink(link)))
+            .log(s"target: $target")
+        }
+      )
+    )
+
+  def testGetAllDirsRecursivelyBrokenLinkInSubDir: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val subDir = new File(dir, "docs/guide")
+      SbtIo.createDirectory(subDir)
+      val link   = createLink(subDir, "page.html", "no-such-file")
+      FileF.getAllDirsRecursively[IO](dir, _ => true).unsafeRunSync() ==== Left(FileError.brokenLink(link))
+    }
+
+  def testGetAllDirsRecursivelyRejectedBrokenLinks: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val links = List("broken" -> "no-such-file", "loop" -> "loop").map {
+        case (name, target) => createLink(dir, name, target)
+      }
+      FileF.getAllDirsRecursively[IO](dir, file => !links.contains(file)).unsafeRunSync() ==== Right(Vector(dir))
+    }
+
+  def testGetAllDirsRecursivelyBrokenLinkInRejectedDir: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val rejected = new File(dir, "rejected")
+      SbtIo.createDirectory(rejected)
+      val _        = createLink(rejected, "page.html", "no-such-file")
+      FileF.getAllDirsRecursively[IO](dir, _.getName =!= "rejected").unsafeRunSync() ==== Right(Vector(dir))
+    }
+
+  def testGetAllDirsRecursivelyWorkingLinks: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val rootDir   = new File(dir, "site")
+      SbtIo.write(new File(rootDir, "index.html"), "1")
+      SbtIo.createDirectory(new File(dir, "docs"))
+      val linkToDir = createLink(rootDir, "docs", "../docs")
+      List("page.html" -> "index.html", "device" -> "/dev/null").foreach {
+        case (name, target) => createLink(rootDir, name, target)
+      }
+      FileF.getAllDirsRecursively[IO](rootDir, _ => true).unsafeRunSync() ==== Right(Vector(rootDir, linkToDir))
+    }
+
+  /* } #332: Fail when there is a broken link or a link loop */
 
 }

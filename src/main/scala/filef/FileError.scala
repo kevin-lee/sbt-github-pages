@@ -26,6 +26,8 @@ object FileError {
 
   final case class AccessDenied(file: File) extends FileError
 
+  final case class BrokenLink(link: File) extends FileError
+
   final case class NotInBaseDir(baseDir: File, file: File) extends FileError
 
   def fromNonFatal: PartialFunction[Throwable, FileError] = {
@@ -53,6 +55,8 @@ object FileError {
 
   def accessDenied(file: File): FileError = AccessDenied(file)
 
+  def brokenLink(link: File): FileError = BrokenLink(link)
+
   def notInBaseDir(baseDir: File, file: File): FileError = NotInBaseDir(baseDir, file)
 
   def render(fileError: FileError): String = fileError match {
@@ -74,6 +78,10 @@ object FileError {
     case AccessDenied(file) =>
       s"The access to ${file.getAbsolutePath} is denied. Check the permissions of the folder that contains it. " +
         "If it is a symbolic link, also check the permissions of the folders in the path of its target."
+
+    case BrokenLink(link) =>
+      s"The symbolic link ${link.getAbsolutePath} is broken. Its target does not exist, or the link is in a link loop. " +
+        "Fix the link or remove it."
 
     case NotInBaseDir(baseDir, file) =>
       s"The given file [$file] is not in the baseDir [$baseDir]"

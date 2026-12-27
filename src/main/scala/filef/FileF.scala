@@ -52,7 +52,7 @@ object FileF {
 
   /** Fails if the access to `file` is denied. Then both `isFile` and `isDirectory` return `false`,
     * so without this check, the callers ignore a file of a folder that can be listed but not entered.
-    * This accepts any other path that is neither a file nor a folder, for example a broken symbolic link.
+    * This accepts any other path that is neither a file nor a folder, for example a broken symbolic link or a named pipe.
     */
   private def checkAccess(file: File): Either[FileError, File] =
     if (file.isFile || file.isDirectory)
@@ -62,6 +62,16 @@ object FileF {
         case Left(_: AccessDeniedException) => FileError.accessDenied(file).asLeft[File]
         case Left(_) | Right(_) => file.asRight[FileError]
       }
+
+  /** Fails if `file` is a symbolic link that cannot be followed, because its target does not exist
+    * or because it is in a link loop.
+    */
+  private def checkLink(file: File): Either[FileError, File] =
+    Either.cond(
+      !Files.isSymbolicLink(file.toPath) || Files.exists(file.toPath),
+      file,
+      FileError.brokenLink(file),
+    )
 
   /** Returns the files and the folders in `dir`. `File.listFiles` returns `null` when it cannot list the folder,
     * so this returns a `FileError` with the folder. It also fails if the access to one of the paths in `dir` is denied.
@@ -91,15 +101,23 @@ object FileF {
 
   /** Returns `rootDir` and all the folders below it that `dirFilter` accepts.
     * `dirFilter` does not apply to `rootDir`, and a folder in a rejected folder is not returned.
+    *
+    * It fails if one of the returned folders has a broken symbolic link or a link loop that `dirFilter` accepts.
+    * It is not known whether the target of such a link was a file or a folder, so `dirFilter` applies to all of them.
     */
   def getAllDirsRecursively[F[_]: Fx: Monad](
     rootDir: File,
     dirFilter: File => Boolean
   ): F[Either[FileError, Vector[File]]] = {
+    def getSubDirs(dir: File): Either[FileError, Vector[File]] =
+      listFiles(dir)
+        .map(_.filter(file => !file.isFile && dirFilter(file)))
+        .flatMap(_.traverse(checkLink))
+        .map(_.filter(_.isDirectory))
+
     @tailrec
     def getAllSubDirs(
       dirs: Vector[File],
-      dirFilter: File => Boolean,
       acc: Vector[File]
     ): Either[FileError, Vector[File]] =
       dirs match {
@@ -107,21 +125,17 @@ object FileF {
           acc.asRight[FileError]
         case dir +: restDirs =>
           if (dir.isDirectory && !acc.exists(_.getCanonicalPath === dir.getCanonicalPath))
-            listFiles(dir) match {
-              case Right(files) =>
-                getAllSubDirs(
-                  restDirs ++ files.filter(file => file.isDirectory && dirFilter(file)),
-                  dirFilter,
-                  acc :+ dir
-                )
+            getSubDirs(dir) match {
+              case Right(subDirs) =>
+                getAllSubDirs(restDirs ++ subDirs, acc :+ dir)
               case Left(fileError) =>
                 fileError.asLeft[Vector[File]]
             }
           else
-            getAllSubDirs(restDirs, dirFilter, acc)
+            getAllSubDirs(restDirs, acc)
       }
 
-    effectOf(getAllSubDirs(Vector(rootDir), dirFilter, Vector.empty))
+    effectOf(getAllSubDirs(Vector(rootDir), Vector.empty))
       .catchNonFatal(FileError.fromNonFatal)
       .map(_.flatMap(identity))
   }
