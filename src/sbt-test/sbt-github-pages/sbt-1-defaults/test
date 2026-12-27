@@ -1,1 +1,22 @@
 > check
+
+# The default commit message has the name of the branch that the project publishes to.
+> checkDefaultCommitMessage Updated gh-pages
+> 'set gitHubPagesBranch := "docs"'
+> checkDefaultCommitMessage Updated docs
+> session clear
+> 'set ThisBuild / gitHubPagesBranch := "docs-of-the-build"'
+> checkDefaultCommitMessage Updated docs-of-the-build
+> 'set gitHubPagesBranch := "docs"'
+> checkDefaultCommitMessage Updated docs
+> session clear
+
+# A commit message set in the project, in ThisBuild or in Global replaces the default message,
+# also when the project sets gitHubPagesBranch.
+> 'set gitHubPagesBranch := "docs"'
+> 'set Global / gitHubPagesPublishCommitMessage := "Message of Global"'
+> checkCommitMessage Message of Global
+> 'set ThisBuild / gitHubPagesPublishCommitMessage := "Message of ThisBuild"'
+> checkCommitMessage Message of ThisBuild
+> 'set gitHubPagesPublishCommitMessage := "Message of the project"'
+> checkCommitMessage Message of the project

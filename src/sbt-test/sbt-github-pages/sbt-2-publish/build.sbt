@@ -11,6 +11,8 @@ lazy val checkFaultsUsed          = taskKey[Unit]("Check that every fault was us
 lazy val checkToken                = taskKey[Unit]("Check that every request has the token of the test")
 lazy val checkEnterpriseHeader     = taskKey[Unit]("Check that every request has the header set in gitHubPagesGitHubHeaders")
 lazy val checkCommitMessage        = taskKey[Unit]("Check the message of the commit request")
+lazy val checkDefaultMessageForDocs =
+  taskKey[Unit]("Check that the branch docs is updated by a commit with the default message")
 lazy val checkForcePush            = taskKey[Unit]("Check that the branch update uses the value of gitHubPagesPublishForcePush")
 lazy val checkIgnoredByDefault     = taskKey[Unit]("Check that target, bin, output and the dot folders are not published")
 lazy val checkDotDirsPublished     = taskKey[Unit]("Check the published files with gitHubPagesIgnoreDotDirs := false")
@@ -30,6 +32,10 @@ val siteDocs: Set[String]  = Set("docs/doc-1.html", "docs/doc-2.html")
 
 /* The only request of a publish that fails after the check of the branch */
 def branchCheck(branch: String): String = s"GET /repos/test-org/test-repo/branches/$branch"
+
+/** The default of gitHubPagesPublishCommitMessage. An environment variable can change it. */
+def defaultMessage(branch: String): String =
+  sys.env.getOrElse("GITHUB_PAGES_PUBLISH_COMMIT_MESSAGE", s"Updated $branch")
 
 /** The error message of the task, or `None` if the task did not fail */
 def errorMessage(result: Result[Unit]): Option[String] =
@@ -70,6 +76,11 @@ lazy val root = (project in file("."))
     checkToken                            := Def.uncached(failIfAny(FakeGitHub.checkToken("test-token"))),
     checkEnterpriseHeader                 := Def.uncached(failIfAny(FakeGitHub.checkHeader("X-Enterprise", "test-value"))),
     checkCommitMessage                    := Def.uncached(failIfAny(FakeGitHub.checkCommitMessage("Publish the test site"))),
+    checkDefaultMessageForDocs            := Def.uncached(
+      failIfAny(
+        FakeGitHub.checkUpdatedBranch("docs") ++ FakeGitHub.checkCommitMessage(defaultMessage("docs"))
+      )
+    ),
     checkForcePush                        := Def.uncached(
       failIfAny(FakeGitHub.checkForcePush(gitHubPagesPublishForcePush.value))
     ),
