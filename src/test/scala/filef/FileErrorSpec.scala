@@ -20,6 +20,11 @@ object FileErrorSpec extends Properties {
     example("FileError.render(NotDirectory) names the file", testRenderNotDirectory),
     example("FileError.render(DirNotReadable) names the folder in one line", testRenderDirNotReadable),
     example("FileError.render(BrokenLink) names the link and says how to fix it", testRenderBrokenLink),
+    example(
+      "FileError.render(LinkOutsideBaseDir) names the link, the target and the baseDir",
+      testRenderLinkOutsideBaseDir,
+    ),
+    example("FileError.render(LinkToContainingDir) names the link and the target", testRenderLinkToContainingDir),
     example("FileError.render(AccessDenied) names the path in one line", testRenderAccessDenied),
     example("FileError.render(NotInBaseDir) names the file and the baseDir", testRenderNotInBaseDir),
   )
@@ -90,6 +95,23 @@ object FileErrorSpec extends Properties {
     FileError.render(FileError.brokenLink(link)) ====
       s"The symbolic link ${link.getAbsolutePath} is broken. Its target does not exist, or the link is in a link loop. " +
       "Fix the link or remove it."
+  }
+
+  def testRenderLinkOutsideBaseDir: Result = {
+    val link    = new File("site/page.html")
+    val target  = new File("other/page.html")
+    val baseDir = new File("site")
+    FileError.render(FileError.linkOutsideBaseDir(link, target, baseDir)) ====
+      s"The path ${link.getAbsolutePath} leads through a symbolic link to ${target.getAbsolutePath}, which is outside the folder ${baseDir.getAbsolutePath}. " +
+      "Replace the link with a copy of its target or remove the link."
+  }
+
+  def testRenderLinkToContainingDir: Result = {
+    val link   = new File("site/docs/latest")
+    val target = new File("site/docs")
+    FileError.render(FileError.linkToContainingDir(link, target)) ====
+      s"The symbolic link ${link.getAbsolutePath} leads back to the folder ${target.getAbsolutePath}, which contains the link, so following it never ends. " +
+      "Remove the link."
   }
 
   def testRenderNotInBaseDir: Result = {

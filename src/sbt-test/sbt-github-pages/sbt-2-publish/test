@@ -199,6 +199,44 @@ $ absent site-broken-link/.nojekyll
 > resetFakeGitHub
 > publishToGitHubPages
 
+# Publish symbolic links to a file, to a folder and to a folder in an ignored folder.
+# Each link is published under its own name, and its target is published too if it is not in an ignored folder.
+> session clear
+$ mkdir site-links/docs site-links/target/doc
+$ copy-file site/page-1.html site-links/index.html
+$ copy-file site/docs/doc-1.html site-links/docs/a.html
+$ copy-file site/docs/doc-2.html site-links/target/doc/b.html
+$ exec ln -s index.html site-links/page.html
+$ exec ln -s docs site-links/alias
+$ exec ln -s target/doc site-links/guide
+> 'set gitHubPagesSiteDir := baseDirectory.value / "site-links"'
+> resetFakeGitHub
+> publishToGitHubPages
+> checkLinksPublished
+
+# Fail when a symbolic link leads to a file outside the site folder, and name the link
+$ mkdir site-link-outside/docs
+$ touch site-link-outside/index.html
+$ exec ln -s ../../site/page-1.html site-link-outside/docs/page.html
+> 'set gitHubPagesSiteDir := baseDirectory.value / "site-link-outside"'
+> resetFakeGitHub
+> checkFailsWithLinkOutside
+$ absent site-link-outside/.nojekyll
+
+# Fail when a symbolic link leads to the folder that contains it, and name the link
+$ mkdir site-endless-link/docs
+$ touch site-endless-link/index.html
+$ exec ln -s . site-endless-link/docs/latest
+> 'set gitHubPagesSiteDir := baseDirectory.value / "site-endless-link"'
+> resetFakeGitHub
+> checkFailsWithEndlessLink
+$ absent site-endless-link/.nojekyll
+
+# Publish when the name of this link is ignored
+> 'set gitHubPagesDirsToIgnore := Set("latest")'
+> resetFakeGitHub
+> publishToGitHubPages
+
 # Fail when there is no GitHub token
 > session clear
 > set gitHubPagesGitHubToken := None

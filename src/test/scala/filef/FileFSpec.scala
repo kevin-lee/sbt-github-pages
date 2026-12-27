@@ -30,7 +30,7 @@ object FileFSpec extends Properties {
     property("FileF.readBytesFromFile reads back exactly the bytes written", testReadBytesFromFile),
     /* #303: Check the edge cases { */
     example(
-      "FileF.getAllDirsRecursively returns each dir only once when a symbolic link points to a parent dir",
+      "FileF.getAllDirsRecursively fails with LinkToContainingDir when a symbolic link points to a parent dir",
       testGetAllDirsRecursivelyWithLinkToParent,
     ),
     example(
@@ -131,6 +131,39 @@ object FileFSpec extends Properties {
       testGetAllDirsRecursivelyWorkingLinks,
     ),
     /* } #332: Fail when there is a broken link or a link loop */
+    /* #335: Publish a link under its own name { */
+    example("FileF.relativePathOf returns the path of a link, not the one of its target", testRelativePathOfLink),
+    example("FileF.relativePathOf accepts a baseDir that is a link", testRelativePathOfBaseDirLink),
+    example(
+      "FileF.relativePathOf fails with LinkOutsideBaseDir for a link to a target outside the baseDir",
+      testRelativePathOfLinkOutside,
+    ),
+    example(
+      "FileF.relativePathOf fails with NotInBaseDir for a path that leaves the baseDir with .. or only starts like it",
+      testRelativePathOfSimilarPaths,
+    ),
+    example(
+      "FileF.getAllDirsRecursively returns a dir and each link to it",
+      testGetAllDirsRecursivelyLinkToSiblingDir,
+    ),
+    example(
+      "FileF.getAllDirsRecursively returns a link to a dir in a dir that the dirFilter rejects",
+      testGetAllDirsRecursivelyLinkIntoRejectedDir,
+    ),
+    example("FileF.getAllDirsRecursively accepts a root dir that is a link", testGetAllDirsRecursivelyRootDirLink),
+    example(
+      "FileF.getAllDirsRecursively fails with LinkOutsideBaseDir for a link to a file or a dir outside the root dir",
+      testGetAllDirsRecursivelyLinkOutside,
+    ),
+    example(
+      "FileF.getAllDirsRecursively fails with LinkToContainingDir for links that never end",
+      testGetAllDirsRecursivelyEndlessLinks,
+    ),
+    example(
+      "FileF.getAllDirsRecursively ignores a link to a dir outside the root dir or to a parent dir that the dirFilter rejects",
+      testGetAllDirsRecursivelyRejectedLinks,
+    ),
+    /* } #335: Publish a link under its own name */
   )
 
   private def canonicalPaths(files: Vector[File]): Set[String] = files.map(_.getCanonicalPath).toSet
@@ -258,9 +291,10 @@ object FileFSpec extends Properties {
     SbtIo.withTemporaryDirectory { dir =>
       val subDir = new File(dir, "sub")
       SbtIo.createDirectory(subDir)
-      val _      = Files.createSymbolicLink(new File(subDir, "link-to-parent").toPath, dir.toPath)
+      val link   = Files.createSymbolicLink(new File(subDir, "link-to-parent").toPath, dir.toPath).toFile
 
-      FileF.getAllDirsRecursively[IO](dir, _ => true).unsafeRunSync() ==== Right(Vector(dir, subDir))
+      FileF.getAllDirsRecursively[IO](dir, _ => true).unsafeRunSync() ====
+        Left(FileError.linkToContainingDir(link, dir.getCanonicalFile))
     }
 
   def testGetAllDirsRecursivelyFilterFails: Result =
@@ -283,7 +317,7 @@ object FileFSpec extends Properties {
       SbtIo.write(file, "content")
 
       FileF.relativePathOf[IO](new File("/"), file).unsafeRunSync() ====
-        Right(file.getCanonicalPath.stripPrefix("/"))
+        Right(file.getAbsolutePath.stripPrefix("/"))
     }
 
   def testReadMissingFile: Result =
@@ -594,14 +628,167 @@ object FileFSpec extends Properties {
     SbtIo.withTemporaryDirectory { dir =>
       val rootDir   = new File(dir, "site")
       SbtIo.write(new File(rootDir, "index.html"), "1")
-      SbtIo.createDirectory(new File(dir, "docs"))
-      val linkToDir = createLink(rootDir, "docs", "../docs")
+      val docs      = new File(rootDir, "target/docs")
+      SbtIo.createDirectory(docs)
+      val linkToDir = createLink(rootDir, "docs", "target/docs")
       List("page.html" -> "index.html", "device" -> "/dev/null").foreach {
         case (name, target) => createLink(rootDir, name, target)
       }
-      FileF.getAllDirsRecursively[IO](rootDir, _ => true).unsafeRunSync() ==== Right(Vector(rootDir, linkToDir))
+      FileF.getAllDirsRecursively[IO](rootDir, _.getName =!= "target").unsafeRunSync() ====
+        Right(Vector(rootDir, linkToDir))
     }
 
   /* } #332: Fail when there is a broken link or a link loop */
+
+  /* #335: Publish a link under its own name { */
+
+  def testRelativePathOfLink: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      SbtIo.write(new File(baseDir, "docs/index.html"), "1")
+      val link       = createLink(baseDir, "page.html", "docs/index.html")
+      val linkToLink = createLink(baseDir, "page-2.html", "page.html")
+      val alias      = createLink(baseDir, "alias", "docs")
+      Result.all(
+        List(
+          link                          -> "page.html",
+          linkToLink                    -> "page-2.html",
+          new File(alias, "index.html") -> s"alias${File.separator}index.html",
+        ).map {
+          case (file, expected) => FileF.relativePathOf[IO](baseDir, file).unsafeRunSync() ==== Right(expected)
+        }
+      )
+    }
+
+  def testRelativePathOfBaseDirLink: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      SbtIo.write(new File(dir, "site-1/index.html"), "1")
+      val baseDir = createLink(dir, "site", "site-1")
+      FileF.relativePathOf[IO](baseDir, new File(baseDir, "index.html")).unsafeRunSync() ==== Right("index.html")
+    }
+
+  def testRelativePathOfLinkOutside: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val baseDir  = new File(dir, "site")
+      /* The name of this folder starts with the name of the baseDir, but it is not in the baseDir. */
+      val target   = new File(dir, "site-other/page.html")
+      SbtIo.createDirectory(baseDir)
+      SbtIo.write(target, "1")
+      val link     = createLink(baseDir, "page.html", "../site-other/page.html")
+      val fileInIt = new File(createLink(baseDir, "docs", "../site-other"), "page.html")
+      Result.all(
+        List(link, fileInIt).map(file =>
+          FileF.relativePathOf[IO](baseDir, file).unsafeRunSync() ====
+            Left(FileError.linkOutsideBaseDir(file, target.getCanonicalFile, baseDir))
+        )
+      )
+    }
+
+  def testRelativePathOfSimilarPaths: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val baseDir = new File(dir, "site")
+      SbtIo.createDirectory(baseDir)
+      SbtIo.write(new File(dir, "site-other/page.html"), "1")
+      Result.all(
+        List(new File(dir, "site-other/page.html"), new File(baseDir, "../site-other/page.html")).map(file =>
+          FileF.relativePathOf[IO](baseDir, file).unsafeRunSync() ==== Left(FileError.notInBaseDir(baseDir, file))
+        )
+      )
+    }
+
+  def testGetAllDirsRecursivelyLinkToSiblingDir: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      SbtIo.createDirectory(new File(dir, "docs/guide"))
+      List("alias-1", "alias-2").foreach(name => createLink(dir, name, "docs"))
+      FileF.getAllDirsRecursively[IO](dir, _ => true).unsafeRunSync().map(_.toSet) ==== Right(
+        List("alias-1", "alias-2", "docs")
+          .flatMap(name => List(new File(dir, name), new File(dir, s"$name/guide")))
+          .toSet + dir
+      )
+    }
+
+  def testGetAllDirsRecursivelyLinkIntoRejectedDir: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      SbtIo.createDirectory(new File(dir, "target/doc"))
+      val link = createLink(dir, "docs", "target/doc")
+      FileF.getAllDirsRecursively[IO](dir, _.getName =!= "target").unsafeRunSync() ==== Right(Vector(dir, link))
+    }
+
+  def testGetAllDirsRecursivelyRootDirLink: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      SbtIo.write(new File(dir, "site-1/docs/index.html"), "1")
+      val rootDir = createLink(dir, "site", "site-1")
+      val link    = createLink(rootDir, "page.html", "docs/index.html")
+      Result.all(
+        List(
+          Result.assert(link.isFile),
+          FileF.getAllDirsRecursively[IO](rootDir, _ => true).unsafeRunSync() ====
+            Right(Vector(rootDir, new File(rootDir, "docs"))),
+        )
+      )
+    }
+
+  def testGetAllDirsRecursivelyLinkOutside: Result =
+    Result.all(
+      List("../site-other", "../site-other/page.html").map(target =>
+        SbtIo.withTemporaryDirectory { dir =>
+          val rootDir = new File(dir, "site")
+          val docs    = new File(rootDir, "docs")
+          SbtIo.createDirectory(docs)
+          SbtIo.write(new File(dir, "site-other/page.html"), "1")
+          val link    = createLink(docs, "link", s"../$target")
+          (FileF.getAllDirsRecursively[IO](rootDir, _ => true).unsafeRunSync() ====
+            Left(FileError.linkOutsideBaseDir(link, new File(rootDir, target).getCanonicalFile, rootDir)))
+            .log(s"target: $target")
+        }
+      )
+    )
+
+  /** The links are given as `link -> target`. `expected` is the link in the error and the folder it leads to. */
+  def testGetAllDirsRecursivelyEndlessLinks: Result =
+    Result.all(
+      List(
+        /* A link to its own folder */
+        List("a/b/link" -> ".")                                                           -> ("a/b/link"   -> "a/b"),
+        /* A link to a folder above its own folder */
+        List("a/b/link" -> "..")                                                          -> ("a/b/link"   -> "a"),
+        /* Two links that lead to each other. The folder `target` is rejected, so there is only one way to them. */
+        List("target/c/link" -> "../d", "target/d/link" -> "../c", "start" -> "target/c") ->
+          ("start/link/link" -> "target/c"),
+        /* A link to a folder that contains the link, but that is not in the path of the link */
+        List("target/c/link" -> "..", "start" -> "target/c")                              -> ("start/link" -> "target"),
+        /* A link to a folder that contains the target of an earlier link in the path, but not the link itself */
+        List("target/c/e/link" -> "../../d", "target/d/link" -> "../c", "start" -> "target/c/e") ->
+          ("start/link/link" -> "target/c"),
+      ).map {
+        case (links, (expectedLink, expectedTarget)) =>
+          SbtIo.withTemporaryDirectory { dir =>
+            List("a/b", "target/c/e", "target/d").foreach(path => SbtIo.createDirectory(new File(dir, path)))
+            links.foreach {
+              case (path, target) =>
+                val link = new File(dir, path)
+                createLink(link.getParentFile, link.getName, target)
+            }
+            (FileF.getAllDirsRecursively[IO](dir, _.getName =!= "target").unsafeRunSync() ====
+              Left(
+                FileError
+                  .linkToContainingDir(new File(dir, expectedLink), new File(dir, expectedTarget).getCanonicalFile)
+              )).log(s"links: ${links.toString}")
+          }
+      }
+    )
+
+  def testGetAllDirsRecursivelyRejectedLinks: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val rootDir = new File(dir, "site")
+      SbtIo.createDirectory(rootDir)
+      SbtIo.createDirectory(new File(dir, "other"))
+      val links   = List("outside" -> "../other", "parent" -> ".").map {
+        case (name, target) => createLink(rootDir, name, target)
+      }
+      FileF.getAllDirsRecursively[IO](rootDir, file => !links.contains(file)).unsafeRunSync() ====
+        Right(Vector(rootDir))
+    }
+
+  /* } #335: Publish a link under its own name */
 
 }

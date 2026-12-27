@@ -28,6 +28,10 @@ object FileError {
 
   final case class BrokenLink(link: File) extends FileError
 
+  final case class LinkOutsideBaseDir(link: File, target: File, baseDir: File) extends FileError
+
+  final case class LinkToContainingDir(link: File, target: File) extends FileError
+
   final case class NotInBaseDir(baseDir: File, file: File) extends FileError
 
   def fromNonFatal: PartialFunction[Throwable, FileError] = {
@@ -57,6 +61,11 @@ object FileError {
 
   def brokenLink(link: File): FileError = BrokenLink(link)
 
+  def linkOutsideBaseDir(link: File, target: File, baseDir: File): FileError =
+    LinkOutsideBaseDir(link, target, baseDir)
+
+  def linkToContainingDir(link: File, target: File): FileError = LinkToContainingDir(link, target)
+
   def notInBaseDir(baseDir: File, file: File): FileError = NotInBaseDir(baseDir, file)
 
   def render(fileError: FileError): String = fileError match {
@@ -82,6 +91,14 @@ object FileError {
     case BrokenLink(link) =>
       s"The symbolic link ${link.getAbsolutePath} is broken. Its target does not exist, or the link is in a link loop. " +
         "Fix the link or remove it."
+
+    case LinkOutsideBaseDir(link, target, baseDir) =>
+      s"The path ${link.getAbsolutePath} leads through a symbolic link to ${target.getAbsolutePath}, which is outside the folder ${baseDir.getAbsolutePath}. " +
+        "Replace the link with a copy of its target or remove the link."
+
+    case LinkToContainingDir(link, target) =>
+      s"The symbolic link ${link.getAbsolutePath} leads back to the folder ${target.getAbsolutePath}, which contains the link, so following it never ends. " +
+        "Remove the link."
 
     case NotInBaseDir(baseDir, file) =>
       s"The given file [$file] is not in the baseDir [$baseDir]"

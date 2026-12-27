@@ -63,18 +63,18 @@ trait GitHubPagesKeys extends GitHubPagesKeysCompat {
 
   lazy val gitHubPagesSiteDir: SettingKey[File] =
     settingKey[File](
-      "The folder contains all the files to be pushed to the GitHub Pages branch specified at gitHubPagesBranch"
+      "The folder contains all the files to be pushed to the GitHub Pages branch specified at gitHubPagesBranch. A symbolic link in it is published under the name of the link with the content of its target. The publishing fails if the target is outside this folder or if it is a folder that contains the link."
     )
 
   lazy val gitHubPagesDirsToIgnore: SettingKey[Set[String]] =
     settingKey[Set[String]](
-      s"A list of directory names to be ignored when committing to the GitHub Pages branch. The case of the names does not matter, so target also ignores Target. This applies only to the directories inside gitHubPagesSiteDir, not to gitHubPagesSiteDir itself. A broken symbolic link with an ignored name is ignored too. Any other broken symbolic link makes the publishing fail. (default: ${defaultDirNamesShouldBeIgnored
+      s"A list of directory names to be ignored when committing to the GitHub Pages branch. The case of the names does not matter, so target also ignores Target. This applies only to the directories inside gitHubPagesSiteDir, not to gitHubPagesSiteDir itself. A symbolic link to a directory and a broken symbolic link are ignored too if the name of the link is ignored. The name of the target does not matter. Any other broken symbolic link makes the publishing fail. (default: ${defaultDirNamesShouldBeIgnored
           .mkString("[", ",", "]")})"
     )
 
   lazy val gitHubPagesIgnoreDotDirs: SettingKey[Boolean] =
     settingKey[Boolean](
-      s"A flag to indicate whether to ignore or not dot directories when committing to the GitHub Pages branch. This applies only to the directories inside gitHubPagesSiteDir, not to gitHubPagesSiteDir itself. If it is true, a broken symbolic link with a name that starts with a dot is ignored too. (default: true so any dot dirs (e.g. .cache, .github, .idea, etc.) are excluded when committing)"
+      s"A flag to indicate whether to ignore or not dot directories when committing to the GitHub Pages branch. This applies only to the directories inside gitHubPagesSiteDir, not to gitHubPagesSiteDir itself. If it is true, a symbolic link to a directory and a broken symbolic link are ignored too if the name of the link starts with a dot. (default: true so any dot dirs (e.g. .cache, .github, .idea, etc.) are excluded when committing)"
     )
 
   lazy val gitHubPagesAcceptedTextExtensions: SettingKey[Set[String]] =

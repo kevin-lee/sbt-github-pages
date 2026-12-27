@@ -371,12 +371,13 @@ object FakeGitHub {
       }
       .toMap
 
-  /** Checks that each published file has the same bytes as the file of the site.
+  /** Checks that the published files are the expected ones and have the same bytes as the files of the site.
     *
+    * @param expectedPaths the paths of all the files that the plugin must publish
     * @param expectedUploads the only files that the plugin must upload as blobs. It must send the other files as text,
     *                        or as the SHA of a file that the branch has already.
     */
-  def checkPublishedBytes(siteDir: File, expectedUploads: Set[String]): List[String] = {
+  def checkPublishedBytes(siteDir: File, expectedPaths: Set[String], expectedUploads: Set[String]): List[String] = {
     val blobs   = uploadedBlobs
     val entries = recorded
       .filter(r => r.method == "POST" && r.path.endsWith("/git/trees"))
@@ -411,7 +412,7 @@ object FakeGitHub {
       if (uploads.sorted == expectedUploads.toList.sorted) List.empty[String]
       else List(s"Expected blob uploads of ${expectedUploads.toList.sorted} but got ${uploads.sorted}")
 
-    checkPublishedPaths(sitePaths(siteDir)) ++ byteFailures ++ uploadFailures
+    checkPublishedPaths(expectedPaths) ++ byteFailures ++ uploadFailures
   }
 
   private def hex(bytes: List[Byte]): String = bytes.map(b => "%02x".format(b)).mkString(" ")
