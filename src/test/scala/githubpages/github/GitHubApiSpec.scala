@@ -230,7 +230,7 @@ object GitHubApiSpec extends Properties {
     example("decodeUtf8 returns None for each kind of invalid UTF-8 bytes", testDecodeUtf8Invalid),
     /* } #307: Keep the bytes of a text file that is not UTF-8 */
     /* #313: Remove the code that never runs { */
-    example("commitAndPush0 sends no request and logs the folder when it cannot read a folder", testUnreadableDir),
+    example("commitAndPush0 sends no request and logs the folder when a folder does not exist", testMissingDir),
     /* } #313: Remove the code that never runs */
   )
 
@@ -1979,26 +1979,23 @@ object GitHubApiSpec extends Properties {
 
   /* #313: Remove the code that never runs { */
 
-  def testUnreadableDir: Result =
+  def testMissingDir: Result =
     SbtIo.withTemporaryDirectory { dir =>
       val baseDir         = new File(dir, "site")
-      val unreadable      = new File(dir, "unreadable")
+      val missing         = new File(dir, "no-such-dir")
       writeFiles(baseDir, List("index.html" -> smallTextContent))
-      SbtIo.createDirectory(unreadable)
-      val isChanged       = unreadable.setReadable(false)
       val entries         = new AtomicReference(Vector.empty[LogEntry])
       val (result, state) = runCommitAndPush(
         FakeGitHubServer.Config.default,
         baseDir,
         forcePush = false,
         log = FakeGitHubServer.logTo(entries),
-        otherDirs = Vector(unreadable),
+        otherDirs = Vector(missing),
       )
       val expected        =
-        GitHubError.fileHandling("getting all files to update commit dir")(FileError.dirNotReadable(unreadable))
+        GitHubError.fileHandling("getting all files to update commit dir")(FileError.notDirectory(missing))
       Result.all(
         List(
-          Result.assert(isChanged).log("The test could not make the folder unreadable"),
           result.leftMap(GitHubError.render) ==== Left(GitHubError.render(expected)),
           FakeGitHubServer.messagesOf(Level.error, entries) ==== Vector(GitHubError.render(expected)),
           state.requests ==== Vector.empty[FakeGitHubServer.RecordedRequest],

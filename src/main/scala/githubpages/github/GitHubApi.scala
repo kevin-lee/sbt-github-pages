@@ -102,16 +102,17 @@ object GitHubApi {
 
     final case class Batch(entriesReversed: NonEmptyList[TreeData], count: Int, bytes: Long)
 
-    def newBatch(entry: TreeData): Batch =
-      Batch(NonEmptyList.one(entry), 1, treeRequestOverheadBytes.toLong + treeDataSize(entry).toLong)
+    def newBatch(entry: TreeData, size: Long): Batch =
+      Batch(NonEmptyList.one(entry), 1, treeRequestOverheadBytes.toLong + size)
 
-    val batchesReversed = treeData.tail.foldLeft(NonEmptyList.one(newBatch(treeData.head))) { (acc, entry) =>
+    val firstBatch      = newBatch(treeData.head, treeDataSize(treeData.head).toLong)
+    val batchesReversed = treeData.tail.foldLeft(NonEmptyList.one(firstBatch)) { (acc, entry) =>
       val current = acc.head
       val size    = treeDataSize(entry).toLong
       if (current.count < maxEntries && current.bytes + size <= maxBytes)
         NonEmptyList(Batch(entry :: current.entriesReversed, current.count + 1, current.bytes + size), acc.tail)
       else
-        newBatch(entry) :: acc
+        newBatch(entry, size) :: acc
     }
     batchesReversed.reverse.map(_.entriesReversed.reverse)
   }
