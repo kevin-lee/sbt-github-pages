@@ -8,11 +8,19 @@ import hedgehog.runner.*
 // `import hedgehog.*` brings `hedgehog.sbt` into scope, which shadows the root `sbt` package.
 import _root_.sbt.io.IO as SbtIo
 
+import com.sun.net.httpserver.{HttpExchange, HttpServer}
+
 import java.io.File
+import java.net.{InetAddress, InetSocketAddress}
+import java.nio.charset.StandardCharsets
 import java.util
+import java.util.Base64
+import java.util.concurrent.atomic.AtomicReference
 import scala.sys.process.Process
 
 /** The tests with a repository run real `git` commands in a temporary folder.
+  * They never run the real `gh`. Git runs `gh` only for a remote that asks for a login,
+  * and the tests with such a remote put a fake `gh` first in the `PATH`.
   *
   * @author Kevin Lee
   * @since 2026-12-27
@@ -41,8 +49,18 @@ object GitHubPagesBranchCheckerSpec extends Properties {
     example("exists is false when only a tag has the name", testTag),
     example("exists fails with the message of Git when the repository of origin is missing", testMissingOrigin),
     example("exists fails with the message of Git when there is no origin", testNoOrigin),
-    example("exists runs one command without redirections", testCommand),
-    example("the failure has the branch, the command, the exit code and the message of Git", testFailureMessage),
+    example("exists runs only the command with the login from gh when it works", testOnlyGhCommand),
+    example("exists runs no second command when the first one finds no branch", testNoSecondCommandWithoutBranch),
+    example("exists runs the plain command when the one with the login from gh fails", testPlainCommandAfterGh),
+    example("exists reads a private origin with the login from gh and saves no login", testLoginFromGh),
+    example("exists uses the login from gh when the login of the user is wrong", testWrongUserLogin),
+    example("exists reads a private origin with the login of the user when gh has no login", testLoginOfUser),
+    example("exists reads a public origin when gh has no login", testPublicOriginWithoutLogin),
+    example("exists fails for a private origin when nothing has a login", testPrivateOriginWithoutLogin),
+    example(
+      "the failure has the branch, and the command, the exit code and the message of both attempts",
+      testFailureMessage
+    ),
     example("the failure says so when Git gives no message", testFailureWithoutGitMessage),
     property("exists finds the exact ref among other refs", testExactRef),
     property("exists fails for every exit code except 0", testExitCodes),
@@ -58,7 +76,10 @@ object GitHubPagesBranchCheckerSpec extends Properties {
   /** Runs `git` in `dir`. It ignores the Git configuration of the user and every inherited `GIT_*` variable,
     * because a variable such as `GIT_DIR` makes Git work on a different repository.
     */
-  private def runIn(dir: File)(command: List[String]): CommandResult = {
+  private def runIn(dir: File)(command: List[String]): CommandResult =
+    runWithEnv(dir, List.empty[(String, String)])(command)
+
+  private def runWithEnv(dir: File, extraEnv: List[(String, String)])(command: List[String]): CommandResult = {
     val javaCommand = new util.ArrayList[String]()
     command.foreach(javaCommand.add(_))
     val builder     = new ProcessBuilder(javaCommand).directory(dir)
@@ -70,6 +91,7 @@ object GitHubPagesBranchCheckerSpec extends Properties {
     environment.put("LC_ALL", "C")
     /* Git must not use a repository in a parent folder. */
     environment.put("GIT_CEILING_DIRECTORIES", dir.getCanonicalFile.getParent)
+    extraEnv.foreach { case (name, value) => environment.put(name, value) }
     GitHubPagesBranchChecker.run(Process(builder))
   }
 
@@ -133,37 +155,229 @@ object GitHubPagesBranchCheckerSpec extends Properties {
       )
     }
 
-  /** The fake command fails when it is not the expected one, so the result shows the command. */
-  def testCommand: Result =
-    exists(
-      {
-        case List("git", "ls-remote", "--heads", "origin", "refs/heads/gh-pages") =>
-          CommandResult(0, List("some-sha\trefs/heads/gh-pages"), List.empty[String])
-        case other => sys.error(s"Unexpected command: ${other.mkString("[", "|", "]")}")
+  private val ghCommand: String =
+    "git -c credential.interactive=false -c credential.helper= -c credential.helper=!gh auth git-credential" +
+      " ls-remote --heads origin refs/heads/gh-pages"
+
+  private val plainCommand: String = "git ls-remote --heads origin refs/heads/gh-pages"
+
+  /** Returns the results in order, one for each command, and keeps the commands. It fails when there are no more results. */
+  private def existsWithResults(results: CommandResult*): (Either[String, Boolean], List[String]) = {
+    val commands = new AtomicReference(Vector.empty[String])
+    val actual   = exists(
+      command => {
+        val index = commands.getAndUpdate(_ :+ command.mkString(" ")).length
+        results.lift(index).getOrElse(sys.error(s"Unexpected command: ${command.mkString(" ")}"))
       },
       "gh-pages"
-    ) ==== Right(true)
+    )
+    (actual, commands.get.toList)
+  }
+
+  private val found: CommandResult = CommandResult(0, List("some-sha\trefs/heads/gh-pages"), List.empty[String])
+
+  def testOnlyGhCommand: Result =
+    existsWithResults(found) ==== ((Right(true), List(ghCommand)))
+
+  def testNoSecondCommandWithoutBranch: Result =
+    existsWithResults(CommandResult(0, List.empty[String], List.empty[String])) ==== ((Right(false), List(ghCommand)))
+
+  def testPlainCommandAfterGh: Result =
+    Result.all(
+      List(
+        existsWithResults(CommandResult(128, List.empty[String], List("some error")), found) ====
+          ((Right(true), List(ghCommand, plainCommand))),
+        existsWithResults(
+          CommandResult(128, List("some-sha\trefs/heads/gh-pages"), List("some error")),
+          CommandResult(0, List.empty[String], List.empty[String])
+        ) ==== ((Right(false), List(ghCommand, plainCommand))),
+      )
+    )
+
+  private val ghLogin: String = "gh-user:gh-password"
+
+  private val userLogin: String = "user:user-password"
+
+  /** @param logins the logins that `origin` got, without repeated ones
+    * @param userHelperOperations what Git asked the credential helper of the user to do. `store` saves a login.
+    */
+  final private case class HttpOriginResult(
+    actual: Either[String, Boolean],
+    logins: List[String],
+    userHelperOperations: List[String],
+  )
+
+  /** Uses a local HTTP server with the branch `gh-pages` as `origin`.
+    *
+    * @param acceptedLogins the logins that can read `origin`. When it is empty, `origin` is public.
+    * @param loginInGh the login that the fake `gh` returns. Without it, `gh` fails as when it has no login.
+    * @param loginInUserHelper the login that the credential helper in the Git configuration returns
+    */
+  private def existsInHttpOrigin(
+    acceptedLogins: List[String],
+    loginInGh: Option[String],
+    loginInUserHelper: Option[String],
+  )(test: HttpOriginResult => Result): Result =
+    withTestRepo { dir =>
+      val logins = new AtomicReference(Vector.empty[String])
+      val server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress, 0), 0)
+      server.createContext(
+        "/",
+        (exchange: HttpExchange) => {
+          val login = Option(exchange.getRequestHeaders.getFirst("Authorization")).fold("no login") { header =>
+            new String(Base64.getDecoder.decode(header.stripPrefix("Basic ")), StandardCharsets.UTF_8)
+          }
+          logins.updateAndGet(_ :+ login)
+          if (acceptedLogins.isEmpty || acceptedLogins.contains(login)) {
+            val content =
+              if (exchange.getRequestURI.getPath.endsWith("/info/refs")) s"${"a" * 40}\trefs/heads/gh-pages\n"
+              else "ref: refs/heads/main\n"
+            val bytes   = content.getBytes(StandardCharsets.UTF_8)
+            exchange.getResponseHeaders.add("Content-Type", "text/plain")
+            exchange.sendResponseHeaders(200, bytes.length.toLong)
+            exchange.getResponseBody.write(bytes)
+          } else {
+            exchange.getResponseHeaders.add("WWW-Authenticate", "Basic realm=\"test\"")
+            exchange.sendResponseHeaders(401, -1L)
+          }
+          exchange.close()
+        }
+      )
+      server.start()
+      try {
+        val bin           = new File(dir.getParentFile, "bin")
+        val userHelperLog = new File(dir.getParentFile, "user-helper.log")
+
+        writeScript(new File(bin, "gh"), "auth git-credential get", loginInGh, "")
+        writeScript(
+          new File(bin, "user-helper"),
+          "get",
+          loginInUserHelper,
+          s"""echo "$$1" >> '${userHelperLog.getCanonicalPath}'"""
+        )
+
+        val port = server.getAddress.getPort.toString
+        git(dir)("remote", "set-url", "origin", s"http://127.0.0.1:$port/some-org/some-repo.git")
+        git(dir)("config", "credential.helper", s"!'${new File(bin, "user-helper").getCanonicalPath}'")
+
+        val env    = List(
+          "PATH"                -> s"${bin.getCanonicalPath}${File.pathSeparator}${sys.env.getOrElse("PATH", "")}",
+          "NO_PROXY"            -> "127.0.0.1",
+          "no_proxy"            -> "127.0.0.1",
+          /* Git must not ask the person who runs the tests for a login. */
+          "GIT_TERMINAL_PROMPT" -> "0",
+          "SSH_ASKPASS"         -> "",
+        )
+        val actual = exists(runWithEnv(dir, env), "gh-pages")
+        test(
+          HttpOriginResult(
+            actual,
+            logins.get.toList.distinct,
+            if (userHelperLog.exists) SbtIo.readLines(userHelperLog).distinct else List.empty[String],
+          )
+        )
+      } finally server.stop(0)
+    }
+
+  /** Writes a credential helper that returns the login only for the given arguments, and fails without a login */
+  private def writeScript(file: File, argumentsOfGet: String, login: Option[String], firstCommand: String): Unit = {
+    val returnLogin = login.map(_.split(':')) match {
+      case Some(Array(username, password)) => s"echo username=$username; echo password=$password"
+      case Some(_) | None => "exit 1"
+    }
+    SbtIo.write(
+      file,
+      s"""#!/bin/sh
+         |$firstCommand
+         |if [ "$$*" = "$argumentsOfGet" ]; then
+         |  $returnLogin
+         |fi
+         |""".stripMargin
+    )
+    val _           = file.setExecutable(true)
+  }
+
+  def testLoginFromGh: Result =
+    existsInHttpOrigin(List(ghLogin), loginInGh = Some(ghLogin), loginInUserHelper = None)(
+      _ ==== HttpOriginResult(Right(true), List("no login", ghLogin), List.empty[String])
+    )
+
+  def testWrongUserLogin: Result =
+    existsInHttpOrigin(List(ghLogin), loginInGh = Some(ghLogin), loginInUserHelper = Some(userLogin))(
+      _ ==== HttpOriginResult(Right(true), List("no login", ghLogin), List.empty[String])
+    )
+
+  def testLoginOfUser: Result =
+    existsInHttpOrigin(List(userLogin), loginInGh = None, loginInUserHelper = Some(userLogin))(
+      _ ==== HttpOriginResult(Right(true), List("no login", userLogin), List("get", "store"))
+    )
+
+  def testPublicOriginWithoutLogin: Result =
+    existsInHttpOrigin(List.empty[String], loginInGh = None, loginInUserHelper = None) { result =>
+      Result.all(
+        List(
+          result.actual ==== Right(true),
+          result.logins ==== List("no login"),
+        )
+      )
+    }
+
+  def testPrivateOriginWithoutLogin: Result =
+    existsInHttpOrigin(List(ghLogin), loginInGh = None, loginInUserHelper = None) { result =>
+      Result.all(
+        List(
+          assertFailure(result.actual, List("`gh-pages`", ghCommand, plainCommand, "Exit code: 128", "fatal: ")),
+          result.logins ==== List("no login"),
+        )
+      )
+    }
 
   def testFailureMessage: Result =
-    exists(_ => CommandResult(128, List.empty[String], List("fatal: first line", "second line")), "docs/pages") ====
-      Left(
-        """>> ❌ Failed to check whether the GitHub Pages branch (`docs/pages`) exists, because Git could not read `origin`.
-          |>> Command: git ls-remote --heads origin refs/heads/docs/pages
-          |>> Exit code: 128
-          |>> Message from Git:
-          |fatal: first line
-          |second line""".stripMargin
+    existsWithResults(
+      CommandResult(128, List.empty[String], List("fatal: first line", "second line")),
+      CommandResult(129, List.empty[String], List("fatal: other line")),
+    ) ==== (
+      (
+        Left(
+          s""">> ❌ Failed to check whether the GitHub Pages branch (`gh-pages`) exists, because Git could not read `origin`.
+             |>> 1. With the login from `gh`
+             |>> Command: $ghCommand
+             |>> Exit code: 128
+             |>> Message from Git:
+             |fatal: first line
+             |second line
+             |>> 2. With the Git configuration of the user
+             |>> Command: $plainCommand
+             |>> Exit code: 129
+             |>> Message from Git:
+             |fatal: other line""".stripMargin
+        ),
+        List(ghCommand, plainCommand)
       )
+    )
 
   def testFailureWithoutGitMessage: Result =
-    exists(_ => CommandResult(1, List.empty[String], List.empty[String]), "gh-pages") ====
-      Left(
-        """>> ❌ Failed to check whether the GitHub Pages branch (`gh-pages`) exists, because Git could not read `origin`.
-          |>> Command: git ls-remote --heads origin refs/heads/gh-pages
-          |>> Exit code: 1
-          |>> Message from Git:
-          |(none)""".stripMargin
+    existsWithResults(
+      CommandResult(1, List.empty[String], List.empty[String]),
+      CommandResult(2, List.empty[String], List.empty[String]),
+    ) ==== (
+      (
+        Left(
+          s""">> ❌ Failed to check whether the GitHub Pages branch (`gh-pages`) exists, because Git could not read `origin`.
+             |>> 1. With the login from `gh`
+             |>> Command: $ghCommand
+             |>> Exit code: 1
+             |>> Message from Git:
+             |(none)
+             |>> 2. With the Git configuration of the user
+             |>> Command: $plainCommand
+             |>> Exit code: 2
+             |>> Message from Git:
+             |(none)""".stripMargin
+        ),
+        List(ghCommand, plainCommand)
       )
+    )
 
   private val genName: Gen[String] = Gen.string(Gen.alphaNum, Range.linear(1, 10))
 

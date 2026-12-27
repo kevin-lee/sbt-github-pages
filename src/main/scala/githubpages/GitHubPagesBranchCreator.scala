@@ -114,23 +114,7 @@ private[githubpages] object GitHubPagesBranchCreator {
       message,
     )
 
-  /** Git gets the login from `gh` only for this command. `gh auth setup-git` would change the global Git configuration.
-    *
-    *   - `credential.interactive=false`: Git fails when there is no login, and does not ask the user for one.
-    *   - `credential.helper=`: Git ignores the credential helpers in the configuration of the user.
-    */
   private def push(commit: String, ghPagesBranch: String): List[String] =
-    List(
-      "git",
-      "-c",
-      "credential.interactive=false",
-      "-c",
-      "credential.helper=",
-      "-c",
-      "credential.helper=!gh auth git-credential",
-      "push",
-      "origin",
-      s"$commit:refs/heads/$ghPagesBranch",
-    )
+    GitWithGhLogin.command ++ List("push", "origin", s"$commit:refs/heads/$ghPagesBranch")
 
 }
