@@ -19,6 +19,7 @@ object FileErrorSpec extends Properties {
     example("FileError.render(Unknown) reports an unknown NonFatal Throwable", testRenderUnknown),
     example("FileError.render(NotDirectory) names the file", testRenderNotDirectory),
     example("FileError.render(DirNotReadable) names the folder in one line", testRenderDirNotReadable),
+    example("FileError.render(AccessDenied) names the path in one line", testRenderAccessDenied),
     example("FileError.render(NotInBaseDir) names the file and the baseDir", testRenderNotInBaseDir),
   )
 
@@ -74,6 +75,13 @@ object FileErrorSpec extends Properties {
     val dir = new File("site/private")
     FileError.render(FileError.dirNotReadable(dir)) ====
       s"The folder ${dir.getAbsolutePath} cannot be read. Check the permissions of the folder."
+  }
+
+  def testRenderAccessDenied: Result = {
+    val file = new File("site/private/a.html")
+    FileError.render(FileError.accessDenied(file)) ====
+      s"The access to ${file.getAbsolutePath} is denied. Check the permissions of the folder that contains it. " +
+      "If it is a symbolic link, also check the permissions of the folders in the path of its target."
   }
 
   def testRenderNotInBaseDir: Result = {

@@ -10,6 +10,8 @@ import effectie.syntax.all.*
 import java.io.{ByteArrayOutputStream, File, FileInputStream}
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.{AccessDeniedException, Files}
 import scala.annotation.tailrec
 
 /** @author Kevin Lee
@@ -48,11 +50,27 @@ object FileF {
                       )
     } yield relativePath).value
 
-  /** `File.listFiles` returns `null` when it cannot list the folder, so this returns a `FileError` with the folder. */
+  /** Fails if the access to `file` is denied. Then both `isFile` and `isDirectory` return `false`,
+    * so without this check, the callers ignore a file of a folder that can be listed but not entered.
+    * This accepts any other path that is neither a file nor a folder, for example a broken symbolic link.
+    */
+  private def checkAccess(file: File): Either[FileError, File] =
+    if (file.isFile || file.isDirectory)
+      file.asRight[FileError]
+    else
+      Either.catchNonFatal(Files.readAttributes(file.toPath, classOf[BasicFileAttributes])) match {
+        case Left(_: AccessDeniedException) => FileError.accessDenied(file).asLeft[File]
+        case Left(_) | Right(_) => file.asRight[FileError]
+      }
+
+  /** Returns the files and the folders in `dir`. `File.listFiles` returns `null` when it cannot list the folder,
+    * so this returns a `FileError` with the folder. It also fails if the access to one of the paths in `dir` is denied.
+    */
   private def listFiles(dir: File): Either[FileError, Vector[File]] =
     Option(dir.listFiles())
       .map(_.toVector)
       .toRight(if (dir.isDirectory) FileError.dirNotReadable(dir) else FileError.notDirectory(dir))
+      .flatMap(_.traverse(checkAccess))
 
   def getAllFiles[F[_]: Fx: Monad](
     dirs: Vector[File]
