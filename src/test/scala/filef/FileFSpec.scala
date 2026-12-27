@@ -2,6 +2,7 @@ package filef
 
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
+import cats.syntax.all.*
 import effectie.instances.ce3.fx.ioFx
 import hedgehog.*
 import hedgehog.runner.*
@@ -11,6 +12,7 @@ import _root_.sbt.io.IO as SbtIo
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 
 /** @author Kevin Lee
   * @since 2026-07-10
@@ -46,6 +48,27 @@ object FileFSpec extends Properties {
     example("FileF.readBytesFromFile fails with FileNotFound when the file does not exist", testReadMissingFile),
     example("FileF.readBytesFromFile returns no bytes for an empty file", testReadEmptyFile),
     /* } #303: Check the edge cases */
+    /* #312: Name the folder that cannot be read { */
+    example("FileF.getFiles returns the files in the order of the given dirs", testGetFilesInOrderOfDirs),
+    example("FileF.getFiles returns no file when no dir is given", testGetFilesNoDirs),
+    example(
+      "FileF.getAllDirsRecursively does not read a dir that the dirFilter rejects",
+      testGetAllDirsRecursivelyRejectedUnreadableDir,
+    ),
+    example(
+      "FileF.getAllDirsRecursively fails with DirNotReadable when the root dir cannot be read",
+      testGetAllDirsRecursivelyUnreadableRootDir,
+    ),
+    example(
+      "FileF.getAllDirsRecursively fails with DirNotReadable when a sub dir cannot be read",
+      testGetAllDirsRecursivelyUnreadableSubDir,
+    ),
+    example("FileF.getFiles fails with DirNotReadable when a dir cannot be read", testGetFilesUnreadableDir),
+    example("FileF.getAllFiles fails with DirNotReadable when a dir cannot be read", testGetAllFilesUnreadableDir),
+    example("FileF.getFiles fails with NotDirectory when a dir does not exist", testGetFilesMissingDir),
+    example("FileF.getFiles fails with NotDirectory when a dir is a file", testGetFilesNotDirectory),
+    example("FileF.getFiles fails with Unknown when the fileFilter raises an exception", testGetFilesFilterFails),
+    /* } #312: Name the folder that cannot be read */
   )
 
   private def canonicalPaths(files: Vector[File]): Set[String] = files.map(_.getCanonicalPath).toSet
@@ -218,5 +241,99 @@ object FileFSpec extends Properties {
     }
 
   /* } #303: Check the edge cases */
+
+  /* #312: Name the folder that cannot be read { */
+
+  /** Creates the dir with a file in it, and runs the test while nobody can read the dir.
+    * The permissions come back after the test, so that the temporary dir can be deleted.
+    */
+  private def withUnreadableDir(dir: File)(test: => Result): Result = {
+    SbtIo.write(new File(dir, "some-file.txt"), "content")
+    val permissions = Files.getPosixFilePermissions(dir.toPath)
+    val _           = Files.setPosixFilePermissions(dir.toPath, PosixFilePermissions.fromString("---------"))
+    try test
+    finally {
+      val _ = Files.setPosixFilePermissions(dir.toPath, permissions)
+    }
+  }
+
+  def testGetFilesInOrderOfDirs: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val files = List("b/1.txt", "a/2.txt", "c/3.txt").map(new File(dir, _)).toVector
+      files.foreach(SbtIo.write(_, "content"))
+
+      FileF.getFiles[IO](files.map(_.getParentFile), _ => true).unsafeRunSync() ==== Right(files)
+    }
+
+  def testGetFilesNoDirs: Result =
+    FileF.getFiles[IO](Vector.empty[File], _ => true).unsafeRunSync() ==== Right(Vector.empty[File])
+
+  def testGetAllDirsRecursivelyRejectedUnreadableDir: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val rejected = new File(dir, "rejected")
+      withUnreadableDir(rejected) {
+        FileF.getAllDirsRecursively[IO](dir, _.getName =!= "rejected").unsafeRunSync() ==== Right(Vector(dir))
+      }
+    }
+
+  def testGetAllDirsRecursivelyUnreadableRootDir: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val rootDir = new File(dir, "root")
+      withUnreadableDir(rootDir) {
+        FileF.getAllDirsRecursively[IO](rootDir, _ => true).unsafeRunSync() ====
+          Left(FileError.dirNotReadable(rootDir))
+      }
+    }
+
+  def testGetAllDirsRecursivelyUnreadableSubDir: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val unreadable = new File(dir, "sub/unreadable")
+      withUnreadableDir(unreadable) {
+        FileF.getAllDirsRecursively[IO](dir, _ => true).unsafeRunSync() ====
+          Left(FileError.dirNotReadable(unreadable))
+      }
+    }
+
+  def testGetFilesUnreadableDir: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      SbtIo.write(new File(dir, "one.txt"), "1")
+      val unreadable = new File(dir, "unreadable")
+      withUnreadableDir(unreadable) {
+        FileF.getFiles[IO](Vector(dir, unreadable), _ => true).unsafeRunSync() ====
+          Left(FileError.dirNotReadable(unreadable))
+      }
+    }
+
+  def testGetAllFilesUnreadableDir: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val unreadable = new File(dir, "unreadable")
+      withUnreadableDir(unreadable) {
+        FileF.getAllFiles[IO](Vector(dir, unreadable)).unsafeRunSync() ====
+          Left(FileError.dirNotReadable(unreadable))
+      }
+    }
+
+  def testGetFilesMissingDir: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val missing = new File(dir, "no-such-dir")
+      FileF.getFiles[IO](Vector(dir, missing), _ => true).unsafeRunSync() ==== Left(FileError.notDirectory(missing))
+    }
+
+  def testGetFilesNotDirectory: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val file = new File(dir, "not-a-dir.txt")
+      SbtIo.write(file, "content")
+      FileF.getFiles[IO](Vector(file), _ => true).unsafeRunSync() ==== Left(FileError.notDirectory(file))
+    }
+
+  def testGetFilesFilterFails: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      SbtIo.write(new File(dir, "one.txt"), "1")
+      FileF.getFiles[IO](Vector(dir), _ => sys.error("The filter failed")).unsafeRunSync().matchPattern {
+        case Left(FileError.Unknown(err)) if err.getMessage.contains("The filter failed") =>
+      }
+    }
+
+  /* } #312: Name the folder that cannot be read */
 
 }

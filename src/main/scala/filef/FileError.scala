@@ -22,6 +22,8 @@ object FileError {
 
   final case class NotDirectory(file: File) extends FileError
 
+  final case class DirNotReadable(dir: File) extends FileError
+
   final case class NotInBaseDir(baseDir: File, file: File) extends FileError
 
   def fromNonFatal: PartialFunction[Throwable, FileError] = {
@@ -45,6 +47,8 @@ object FileError {
 
   def notDirectory(file: File): FileError = NotDirectory(file)
 
+  def dirNotReadable(dir: File): FileError = DirNotReadable(dir)
+
   def notInBaseDir(baseDir: File, file: File): FileError = NotInBaseDir(baseDir, file)
 
   def render(fileError: FileError): String = fileError match {
@@ -59,6 +63,9 @@ object FileError {
 
     case NotDirectory(file) =>
       s"FileError.NotDirectory - $file is not a directory."
+
+    case DirNotReadable(dir) =>
+      s"The folder ${dir.getAbsolutePath} cannot be read. Check the permissions of the folder."
 
     case NotInBaseDir(baseDir, file) =>
       s"The given file [$file] is not in the baseDir [$baseDir]"
