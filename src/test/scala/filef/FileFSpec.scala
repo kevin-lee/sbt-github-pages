@@ -83,6 +83,35 @@ object FileFSpec extends Properties {
       testGetAllDirsRecursivelyFilterOnlyDirs
     ),
     /* } #317: Do not apply the dirFilter to the root dir */
+    /* #325: Fail when access to a file or a folder is denied { */
+    example("FileF.getFiles ignores a broken link, a link loop and a named pipe", testGetFilesIgnoresOtherPaths),
+    example(
+      "FileF.getAllDirsRecursively ignores a broken link, a link loop and a named pipe",
+      testGetAllDirsRecursivelyIgnoresOtherPaths,
+    ),
+    example(
+      "FileF.getAllDirsRecursively accepts an empty dir that cannot be entered",
+      testGetAllDirsRecursivelyEmptyDirNotEnterable,
+    ),
+    example(
+      "FileF.getAllDirsRecursively does not check a dir that the dirFilter rejects and that cannot be entered",
+      testGetAllDirsRecursivelyRejectedDirNotEnterable,
+    ),
+    example("FileF.getFiles fails with AccessDenied when a dir cannot be entered", testGetFilesDirNotEnterable),
+    example("FileF.getAllFiles fails with AccessDenied when a dir cannot be entered", testGetAllFilesDirNotEnterable),
+    example(
+      "FileF.getAllDirsRecursively fails with AccessDenied when the root dir cannot be entered",
+      testGetAllDirsRecursivelyRootDirNotEnterable,
+    ),
+    example(
+      "FileF.getAllDirsRecursively fails with AccessDenied when a sub dir cannot be entered",
+      testGetAllDirsRecursivelySubDirNotEnterable,
+    ),
+    example(
+      "FileF.getFiles fails with AccessDenied for a link to a file in a dir that cannot be entered",
+      testGetFilesLinkIntoDirNotEnterable,
+    ),
+    /* } #325: Fail when access to a file or a folder is denied */
   )
 
   private def canonicalPaths(files: Vector[File]): Set[String] = files.map(_.getCanonicalPath).toSet
@@ -264,8 +293,15 @@ object FileFSpec extends Properties {
     */
   private def withUnreadableDir(dir: File)(test: => Result): Result = {
     SbtIo.write(new File(dir, "some-file.txt"), "content")
+    withDirPermissions(dir, "---------")(test)
+  }
+
+  /** Runs the test while the existing dir has the given permissions, for example `r--r--r--`.
+    * The permissions come back after the test, so that the temporary dir can be deleted.
+    */
+  private def withDirPermissions(dir: File, testPermissions: String)(test: => Result): Result = {
     val permissions = Files.getPosixFilePermissions(dir.toPath)
-    val _           = Files.setPosixFilePermissions(dir.toPath, PosixFilePermissions.fromString("---------"))
+    val _           = Files.setPosixFilePermissions(dir.toPath, PosixFilePermissions.fromString(testPermissions))
     try test
     finally {
       val _ = Files.setPosixFilePermissions(dir.toPath, permissions)
@@ -383,5 +419,112 @@ object FileFSpec extends Properties {
     }
 
   /* } #317: Do not apply the dirFilter to the root dir */
+
+  /* #325: Fail when access to a file or a folder is denied { */
+
+  /** The permissions of a dir that can be listed but not entered */
+  private val listOnly: String = "r--r--r--"
+
+  /** Creates a broken link, a link loop and a named pipe in the dir. None of them is a file or a dir. */
+  private def createOtherPaths(dir: File): Unit = {
+    val loop     = new File(dir, "loop").toPath
+    List(
+      new File(dir, "broken-link").toPath -> new File(dir, "no-such-file").toPath,
+      loop                                -> loop,
+    ).foreach { case (link, target) => Files.createSymbolicLink(link, target) }
+    val exitCode = scala.sys.process.Process(List("mkfifo", new File(dir, "pipe").getPath)).!
+    if (exitCode === 0) () else sys.error(s"mkfifo failed with the exit code ${exitCode.toString}")
+  }
+
+  def testGetFilesIgnoresOtherPaths: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val file = new File(dir, "one.txt")
+      SbtIo.write(file, "1")
+      createOtherPaths(dir)
+      FileF.getFiles[IO](Vector(dir), _ => true).unsafeRunSync() ==== Right(Vector(file))
+    }
+
+  def testGetAllDirsRecursivelyIgnoresOtherPaths: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val subDir = new File(dir, "sub")
+      SbtIo.createDirectory(subDir)
+      createOtherPaths(dir)
+      FileF.getAllDirsRecursively[IO](dir, _ => true).unsafeRunSync() ==== Right(Vector(dir, subDir))
+    }
+
+  def testGetAllDirsRecursivelyEmptyDirNotEnterable: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val emptyDir = new File(dir, "empty")
+      SbtIo.createDirectory(emptyDir)
+      withDirPermissions(emptyDir, listOnly) {
+        FileF.getAllDirsRecursively[IO](dir, _ => true).unsafeRunSync() ==== Right(Vector(dir, emptyDir))
+      }
+    }
+
+  def testGetAllDirsRecursivelyRejectedDirNotEnterable: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val rejected = new File(dir, "rejected")
+      SbtIo.write(new File(rejected, "one.txt"), "1")
+      withDirPermissions(rejected, listOnly) {
+        FileF.getAllDirsRecursively[IO](dir, _.getName =!= "rejected").unsafeRunSync() ==== Right(Vector(dir))
+      }
+    }
+
+  def testGetFilesDirNotEnterable: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      SbtIo.write(new File(dir, "one.txt"), "1")
+      val locked = new File(dir, "locked")
+      val file   = new File(locked, "two.txt")
+      SbtIo.write(file, "2")
+      withDirPermissions(locked, listOnly) {
+        FileF.getFiles[IO](Vector(dir, locked), _ => true).unsafeRunSync() ==== Left(FileError.accessDenied(file))
+      }
+    }
+
+  def testGetAllFilesDirNotEnterable: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val locked = new File(dir, "locked")
+      val file   = new File(locked, "one.txt")
+      SbtIo.write(file, "1")
+      withDirPermissions(locked, listOnly) {
+        FileF.getAllFiles[IO](Vector(dir, locked)).unsafeRunSync() ==== Left(FileError.accessDenied(file))
+      }
+    }
+
+  def testGetAllDirsRecursivelyRootDirNotEnterable: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val rootDir = new File(dir, "root")
+      val file    = new File(rootDir, "one.txt")
+      SbtIo.write(file, "1")
+      withDirPermissions(rootDir, listOnly) {
+        FileF.getAllDirsRecursively[IO](rootDir, _ => true).unsafeRunSync() ==== Left(FileError.accessDenied(file))
+      }
+    }
+
+  def testGetAllDirsRecursivelySubDirNotEnterable: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val locked = new File(dir, "sub/locked")
+      val subDir = new File(locked, "docs")
+      SbtIo.createDirectory(subDir)
+      withDirPermissions(locked, listOnly) {
+        FileF.getAllDirsRecursively[IO](dir, _ => true).unsafeRunSync() ==== Left(FileError.accessDenied(subDir))
+      }
+    }
+
+  def testGetFilesLinkIntoDirNotEnterable: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val siteDir = new File(dir, "site")
+      val locked  = new File(dir, "locked")
+      val target  = new File(locked, "one.txt")
+      val link    = new File(siteDir, "link.txt")
+      SbtIo.createDirectory(siteDir)
+      SbtIo.write(target, "1")
+      val _       = Files.createSymbolicLink(link.toPath, target.toPath)
+      withDirPermissions(locked, listOnly) {
+        FileF.getFiles[IO](Vector(siteDir), _ => true).unsafeRunSync() ==== Left(FileError.accessDenied(link))
+      }
+    }
+
+  /* } #325: Fail when access to a file or a folder is denied */
 
 }

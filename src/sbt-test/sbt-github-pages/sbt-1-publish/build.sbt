@@ -27,6 +27,8 @@ lazy val checkFailsWithNothingToPush = taskKey[Unit]("Check that publishing a si
 lazy val checkFailsWithoutSiteDir    = taskKey[Unit]("Check that publishing a site folder that does not exist fails")
 lazy val checkFailsWithUnreadableDir =
   taskKey[Unit]("Check that publishing a site with a folder that cannot be read fails and names the folder")
+lazy val checkFailsWithAccessDenied  =
+  taskKey[Unit]("Check that publishing a site with a folder that cannot be entered fails and names the file in it")
 lazy val checkFailsWithoutToken      = taskKey[Unit]("Check that publishing without a GitHub token fails")
 lazy val checkFailsWithoutRepoNames  =
   taskKey[Unit]("Check that publishing fails before the first request when the org name or the repo name is empty")
@@ -120,6 +122,16 @@ lazy val root = (project in file("."))
         FakeGitHub.checkFailure(
           publishError.value,
           List(s"The folder ${(gitHubPagesSiteDir.value / "docs" / "private").getAbsolutePath} cannot be read"),
+          List(branchCheck("gh-pages")),
+        )
+      ),
+    checkFailsWithAccessDenied            :=
+      failIfAny(
+        FakeGitHub.checkFailure(
+          publishError.value,
+          List(
+            s"The access to ${(gitHubPagesSiteDir.value / "docs" / "private" / "a.html").getAbsolutePath} is denied"
+          ),
           List(branchCheck("gh-pages")),
         )
       ),

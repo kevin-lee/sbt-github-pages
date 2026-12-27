@@ -175,6 +175,16 @@ $ exec chmod 000 site-unreadable/docs/private
 $ absent site-unreadable/.nojekyll
 $ exec chmod 755 site-unreadable/docs/private
 
+# Fail when a folder in the site folder can be listed but not entered, and name the file that cannot be accessed
+$ mkdir site-not-enterable/docs/private
+$ touch site-not-enterable/index.html site-not-enterable/docs/private/a.html
+$ exec chmod 444 site-not-enterable/docs/private
+> 'set gitHubPagesSiteDir := baseDirectory.value / "site-not-enterable"'
+> resetFakeGitHub
+> checkFailsWithAccessDenied
+$ absent site-not-enterable/.nojekyll
+$ exec chmod 755 site-not-enterable/docs/private
+
 # Fail when there is no GitHub token
 > session clear
 > set gitHubPagesGitHubToken := None
