@@ -151,6 +151,14 @@ object GitHubPagesPlugin extends AutoPlugin {
                      else pureOf(GitHubError.noFilesToPublish(siteDir)).leftT[Unit]
     } yield ()).value
 
+  /** Fails if the org name or the repo name is empty, which is the default when the plugin cannot get it from `origin` */
+  private[githubpages] def checkGitHubRepo(gitHubRepo: Data.GitHubRepo): Either[GitHubError, Unit] =
+    Either.cond(
+      gitHubRepo.org.org.trim.nonEmpty && gitHubRepo.repo.repo.trim.nonEmpty,
+      (),
+      GitHubError.gitHubRepoNotSet(gitHubRepo),
+    )
+
   override lazy val globalSettings: Seq[Def.Setting[?]] = Seq(
     gitHubPagesBranch           := "gh-pages",
     gitHubPagesNoJekyll         := true,
@@ -268,6 +276,9 @@ object GitHubPagesPlugin extends AutoPlugin {
         val requestTimeout           = gitHubPagesPublishRequestTimeout.value
         @SuppressWarnings(Array("org.wartremover.warts.Throw"))
         val publishToGitHubPagesTask = Def.task {
+          returnOrThrowMessageOnlyException(checkGitHubRepo(Data.GitHubRepo(gitHubRepoOrg, gitHubRepoRepo)))(
+            GitHubError.render
+          )
           (for {
             commitMessage <- IO.pure(commitMessage)
             _             <- IO(

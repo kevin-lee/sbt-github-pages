@@ -150,6 +150,18 @@ $ absent site-only-ignored/.nojekyll
 > resetFakeGitHub
 > checkFailsWithoutToken
 
+# Fail before the first request when the org name, the repo name or both are empty.
+# They are empty by default when the URL of `origin` is not a GitHub one.
+> session clear
+> 'set gitHubPagesOrgName := ""'
+> resetFakeGitHub
+> checkFailsWithoutRepoNames
+> 'set gitHubPagesRepoName := ""'
+> checkFailsWithoutRepoNames
+> session clear
+> 'set gitHubPagesRepoName := ""'
+> checkFailsWithoutRepoNames
+
 # Fail when the GitHub Pages branch does not exist
 > session clear
 > 'set gitHubPagesBranch := "no-such-branch"'

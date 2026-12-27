@@ -66,6 +66,12 @@ object GitHubError {
       new NoFilesToPublish(siteDir)
   }
 
+  final case class GitHubRepoNotSet(gitHubRepo: GitHubRepo) extends GitHubError
+  object GitHubRepoNotSet {
+    private[GitHubError] def apply(gitHubRepo: GitHubRepo): GitHubError =
+      new GitHubRepoNotSet(gitHubRepo)
+  }
+
   final case class ConnectionFailure(forWhat: String, throwable: Throwable) extends GitHubError
   object ConnectionFailure {
     private[GitHubError] def apply(forWhat: String, throwable: Throwable): GitHubError =
@@ -108,6 +114,8 @@ object GitHubError {
   def siteDirNotFound(siteDir: SiteDir): GitHubError = SiteDirNotFound(siteDir)
 
   def noFilesToPublish(siteDir: SiteDir): GitHubError = NoFilesToPublish(siteDir)
+
+  def gitHubRepoNotSet(gitHubRepo: GitHubRepo): GitHubError = GitHubRepoNotSet(gitHubRepo)
 
   def connectionFailure(forWhat: String, throwable: Throwable): GitHubError = ConnectionFailure(forWhat, throwable)
 
@@ -175,6 +183,14 @@ object GitHubError {
         "A .nojekyll file alone does not count, and the plugin ignores the folders " +
         "set by gitHubPagesDirsToIgnore and gitHubPagesIgnoreDotDirs. " +
         "Check the value of gitHubPagesSiteDir, and build the site before you publish it."
+
+    /* This does not show the URL of the remote, because it can contain a token. */
+    case GitHubRepoNotSet(gitHubRepo) =>
+      "GitHubError: The GitHub repo to publish to is not known, " +
+        "because gitHubPagesOrgName or gitHubPagesRepoName is empty " +
+        s"(gitHubPagesOrgName: '${gitHubRepo.org.org}', gitHubPagesRepoName: '${gitHubRepo.repo.repo}'). " +
+        "By default, the plugin gets both from the URL of the Git remote `origin` if it is a github.com URL. " +
+        "Check the URL with `git remote get-url origin`, or set both gitHubPagesOrgName and gitHubPagesRepoName."
 
     case ConnectionFailure(forWhat, throwable) =>
       s"GitHubError: The connection to GitHub failed when $forWhat - ${renderThrowable(throwable)}"

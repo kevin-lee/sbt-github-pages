@@ -24,6 +24,8 @@ lazy val publishError                = taskKey[Option[String]]("Run publishToGit
 lazy val checkFailsWithNothingToPush = taskKey[Unit]("Check that publishing a site folder without files to publish fails")
 lazy val checkFailsWithoutSiteDir    = taskKey[Unit]("Check that publishing a site folder that does not exist fails")
 lazy val checkFailsWithoutToken      = taskKey[Unit]("Check that publishing without a GitHub token fails")
+lazy val checkFailsWithoutRepoNames  =
+  taskKey[Unit]("Check that publishing fails before the first request when the org name or the repo name is empty")
 lazy val checkFailsWithoutBranch     = taskKey[Unit]("Check that publishing to a branch that does not exist fails")
 
 /* The files of the site folder that are not in a sub-folder, with the .nojekyll that the plugin creates */
@@ -112,6 +114,14 @@ lazy val root = (project in file("."))
         FakeGitHub.checkFailure(
           publishError.value,
           List("You must provide a GitHub token"),
+          List.empty[String],
+        )
+      ),
+    checkFailsWithoutRepoNames            :=
+      failIfAny(
+        FakeGitHub.checkFailure(
+          publishError.value,
+          List("gitHubPagesOrgName", "gitHubPagesRepoName"),
           List.empty[String],
         )
       ),
