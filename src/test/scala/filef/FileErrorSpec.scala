@@ -18,6 +18,7 @@ object FileErrorSpec extends Properties {
     example("FileError.render(Io) reports an IOException", testRenderIo),
     example("FileError.render(Unknown) reports an unknown NonFatal Throwable", testRenderUnknown),
     example("FileError.render(NotDirectory) names the file", testRenderNotDirectory),
+    example("FileError.render(DirNotReadable) names the folder in one line", testRenderDirNotReadable),
     example("FileError.render(NotInBaseDir) names the file and the baseDir", testRenderNotInBaseDir),
   )
 
@@ -67,6 +68,12 @@ object FileErrorSpec extends Properties {
       .assert(rendered.contains("FileError.NotDirectory"))
       .and(Result.assert(rendered.contains("some-file.txt")))
       .log(s"rendered=$rendered")
+  }
+
+  def testRenderDirNotReadable: Result = {
+    val dir = new File("site/private")
+    FileError.render(FileError.dirNotReadable(dir)) ====
+      s"The folder ${dir.getAbsolutePath} cannot be read. Check the permissions of the folder."
   }
 
   def testRenderNotInBaseDir: Result = {

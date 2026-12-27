@@ -48,6 +48,12 @@ object FileF {
                       )
     } yield relativePath).value
 
+  /** `File.listFiles` returns `null` when it cannot list the folder, so this returns a `FileError` with the folder. */
+  private def listFiles(dir: File): Either[FileError, Vector[File]] =
+    Option(dir.listFiles())
+      .map(_.toVector)
+      .toRight(if (dir.isDirectory) FileError.dirNotReadable(dir) else FileError.notDirectory(dir))
+
   def getAllFiles[F[_]: Fx: Monad](
     dirs: Vector[File]
   ): F[Either[FileError, Vector[File]]] =
@@ -57,33 +63,42 @@ object FileF {
     dirs: Vector[File],
     fileFilter: File => Boolean
   ): F[Either[FileError, Vector[File]]] =
-    pureOf(dirs)
-      .map(dirs =>
-        (for {
-          dir  <- dirs
-          file <- dir.listFiles(fl => fl.isFile && fileFilter(fl))
-        } yield file).asRight[FileError]
-      )
+    effectOf(
+      dirs
+        .traverse(dir => listFiles(dir).map(_.filter(file => file.isFile && fileFilter(file))))
+        .map(_.flatten)
+    )
+      .catchNonFatal(FileError.fromNonFatal)
+      .map(_.flatMap(identity))
 
   def getAllDirsRecursively[F[_]: Fx: Monad](
     rootDir: File,
     dirFilter: File => Boolean
   ): F[Either[FileError, Vector[File]]] = {
-    // TODO: improve it with proper error handling
     @tailrec
-    def getAllSubDirs(dirs: Vector[File], dirFilter: File => Boolean, acc: Vector[File]): Vector[File] =
+    def getAllSubDirs(
+      dirs: Vector[File],
+      dirFilter: File => Boolean,
+      acc: Vector[File]
+    ): Either[FileError, Vector[File]] =
       dirs match {
         case Vector() =>
-          acc
+          acc.asRight[FileError]
         case dir +: restDirs =>
           if (dir.isDirectory && dirFilter(dir) && !acc.exists(_.getCanonicalPath === dir.getCanonicalPath))
-            getAllSubDirs(restDirs ++ dir.listFiles().toVector, dirFilter, acc :+ dir)
+            listFiles(dir) match {
+              case Right(files) =>
+                getAllSubDirs(restDirs ++ files, dirFilter, acc :+ dir)
+              case Left(fileError) =>
+                fileError.asLeft[Vector[File]]
+            }
           else
             getAllSubDirs(restDirs, dirFilter, acc)
       }
 
     effectOf(getAllSubDirs(Vector(rootDir), dirFilter, Vector.empty))
       .catchNonFatal(FileError.fromNonFatal)
+      .map(_.flatMap(identity))
   }
 
   def readBytesFromFile[F[_]: Fx: Monad: MCancel](

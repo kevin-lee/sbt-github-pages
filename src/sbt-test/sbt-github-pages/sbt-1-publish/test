@@ -144,6 +144,16 @@ $ touch site-only-ignored/target/a.html
 > checkFailsWithNothingToPush
 $ absent site-only-ignored/.nojekyll
 
+# Fail when a folder in the site folder cannot be read, and name this folder
+$ mkdir site-unreadable/docs/private
+$ touch site-unreadable/index.html site-unreadable/docs/private/a.html
+$ exec chmod 000 site-unreadable/docs/private
+> 'set gitHubPagesSiteDir := baseDirectory.value / "site-unreadable"'
+> resetFakeGitHub
+> checkFailsWithUnreadableDir
+$ absent site-unreadable/.nojekyll
+$ exec chmod 755 site-unreadable/docs/private
+
 # Fail when there is no GitHub token
 > session clear
 > set gitHubPagesGitHubToken := None
