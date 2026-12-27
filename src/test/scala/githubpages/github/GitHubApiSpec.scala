@@ -232,6 +232,12 @@ object GitHubApiSpec extends Properties {
     /* #313: Remove the code that never runs { */
     example("commitAndPush0 sends no request and logs the folder when a folder does not exist", testMissingDir),
     /* } #313: Remove the code that never runs */
+    /* #329: Accept a file of exactly gitHubPagesAcceptedTextMaxLength bytes as text { */
+    example(
+      "commitAndPush0 sends a text file of exactly the max length inline and uploads a longer one as a blob",
+      testTextFileOfMaxLength,
+    ),
+    /* } #329: Accept a file of exactly gitHubPagesAcceptedTextMaxLength bytes as text */
   )
 
   implicit val canLog: CanLog = FakeGitHubServer.noOpCanLog
@@ -2004,5 +2010,30 @@ object GitHubApiSpec extends Properties {
     }
 
   /* } #313: Remove the code that never runs */
+
+  /* #329: Accept a file of exactly gitHubPagesAcceptedTextMaxLength bytes as text { */
+
+  def testTextFileOfMaxLength: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      val maxLengthText   = "a" * GitHubApi.defaultMaximumLength
+      val longerText      = maxLengthText + "a"
+      writeFiles(
+        baseDir,
+        List("longer.html" -> longerText.getBytes("UTF-8"), "max.html" -> maxLengthText.getBytes("UTF-8")),
+      )
+      val (result, state) = runCommitAndPush(FakeGitHubServer.Config.default, baseDir, forcePush = false)
+      Result.all(
+        List(
+          publishedSha(result) ==== published,
+          FakeGitHubServer.blobContents(state) ==== Right(List(utf8Bytes(longerText))),
+          FakeGitHubServer.treeRequests(state).map(shaEntries) ==== Right(
+            List("longer.html" -> FakeGitHubServer.blobSha(1))
+          ),
+          FakeGitHubServer.treeRequests(state).map(inlineEntries) ==== Right(List("max.html" -> maxLengthText)),
+        )
+      )
+    }
+
+  /* } #329: Accept a file of exactly gitHubPagesAcceptedTextMaxLength bytes as text */
 
 }
