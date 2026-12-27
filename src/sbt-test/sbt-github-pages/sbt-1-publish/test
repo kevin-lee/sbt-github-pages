@@ -103,6 +103,12 @@ $ absent site-no-jekyll/.nojekyll
 > publishToGitHubPages
 > checkBytesPublished
 
+# Send utf8.html as text, not as a blob, when the extension in the setting has upper-case letters
+> 'set gitHubPagesAcceptedTextExtensions := Set(".HTML", ".TXT")'
+> resetFakeGitHub
+> publishToGitHubPages
+> checkBytesPublished
+
 # Publish a site folder that has an ignored name (output) or a name that starts with a dot (.site).
 # The folders inside it that have an ignored name are still not published.
 > session clear

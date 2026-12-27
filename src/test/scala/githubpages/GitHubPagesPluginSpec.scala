@@ -121,7 +121,7 @@ object GitHubPagesPluginSpec extends Properties {
     } yield acceptedNamesWith(Set(nameToIgnore), ignoreDotDirs)(List(dirName, s"${dirName}1")) ==== List(s"${dirName}1")
 
   /** The name with each letter in upper case or lower case at random */
-  private def genInAnyCase(name: String): Gen[String] =
+  private[githubpages] def genInAnyCase(name: String): Gen[String] =
     Gen
       .list(Gen.boolean, Range.singleton(name.length))
       .map(upperCases =>
