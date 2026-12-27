@@ -61,6 +61,11 @@ object GitHubPagesPluginSpec extends Properties {
     example("checkSiteDir fails with BrokenLink when the site has a broken link", testCheckSiteDirBrokenLink),
     example("checkSiteDir accepts a broken link that has an ignored name", testCheckSiteDirIgnoredBrokenLinks),
     /* } #332: Fail when there is a broken link */
+    /* #335: Publish a link under its own name { */
+    example("checkSiteDir accepts links to targets in the site folder", testCheckSiteDirLinks),
+    example("checkSiteDir fails when a link leads outside the site folder or never ends", testCheckSiteDirWrongLinks),
+    example("checkSiteDir accepts a link that never ends and has an ignored name", testCheckSiteDirIgnoredLink),
+    /* } #335: Publish a link under its own name */
   )
 
   def testReturnRight: Property =
@@ -294,5 +299,46 @@ object GitHubPagesPluginSpec extends Properties {
     checkSiteDirWithBrokenLinks(List(".#index.html", "Target"))(_ => Right(()))
 
   /* } #332: Fail when there is a broken link */
+
+  /* #335: Publish a link under its own name { */
+
+  /** Checks a site folder that has docs/index.html and the links given as `name -> target` */
+  private def checkSiteDirWithLinks(
+    links: List[(String, String)]
+  )(expected: File => Either[GitHubError, Unit]): Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val siteDir = new File(dir, "site")
+      SbtIo.touch(new File(siteDir, "docs/index.html"))
+      SbtIo.touch(new File(dir, "other/page.html"))
+      links.foreach {
+        case (name, target) => Files.createSymbolicLink(new File(siteDir, name).toPath, Paths.get(target))
+      }
+      checkSiteDir(siteDir) ==== expected(siteDir)
+    }
+
+  def testCheckSiteDirLinks: Result =
+    checkSiteDirWithLinks(List("page.html" -> "docs/index.html", "alias" -> "docs"))(_ => Right(()))
+
+  def testCheckSiteDirWrongLinks: Result =
+    Result.all(
+      List[(String, (File, File) => FileError)](
+        "../other/page.html" -> ((link, siteDir) =>
+          FileError.linkOutsideBaseDir(link, new File(siteDir, "../other/page.html").getCanonicalFile, siteDir)
+        ),
+        "."                  -> ((link, siteDir) => FileError.linkToContainingDir(link, siteDir.getCanonicalFile)),
+      ).map {
+        case (target, fileError) =>
+          checkSiteDirWithLinks(List("link" -> target))(siteDir =>
+            Left(
+              GitHubError.fileHandling("getting the folders to publish")(fileError(new File(siteDir, "link"), siteDir))
+            )
+          )
+      }
+    )
+
+  def testCheckSiteDirIgnoredLink: Result =
+    checkSiteDirWithLinks(List("Target" -> "."))(_ => Right(()))
+
+  /* } #335: Publish a link under its own name */
 
 }

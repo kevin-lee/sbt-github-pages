@@ -26,6 +26,7 @@ import _root_.sbt.io.IO as SbtIo
 import java.io.{File, IOException}
 import java.net.{ConnectException, UnknownHostException}
 import java.nio.channels.ClosedChannelException
+import java.nio.file.{Files, Paths}
 import java.time.Instant
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
@@ -238,6 +239,10 @@ object GitHubApiSpec extends Properties {
       testTextFileOfMaxLength,
     ),
     /* } #329: Accept a file of exactly gitHubPagesAcceptedTextMaxLength bytes as text */
+    /* #335: Publish a link under its own name { */
+    example("commitAndPush0 publishes a link under its own name with the content of its target", testLinks),
+    example("commitAndPush0 uploads no file when a link leads outside the baseDir", testLinkOutsideBaseDir),
+    /* } #335: Publish a link under its own name */
   )
 
   implicit val canLog: CanLog = FakeGitHubServer.noOpCanLog
@@ -2035,5 +2040,43 @@ object GitHubApiSpec extends Properties {
     }
 
   /* } #329: Accept a file of exactly gitHubPagesAcceptedTextMaxLength bytes as text */
+
+  /* #335: Publish a link under its own name { */
+
+  private def createLink(dir: File, name: String, target: String): File =
+    Files.createSymbolicLink(new File(dir, name).toPath, Paths.get(target)).toFile
+
+  def testLinks: Result =
+    SbtIo.withTemporaryDirectory { baseDir =>
+      writeFiles(baseDir, List("docs/a.html" -> "A".getBytes("UTF-8"), "index.html" -> "Index".getBytes("UTF-8")))
+      List("page.html" -> "index.html", "alias" -> "docs").foreach {
+        case (name, target) => createLink(baseDir, name, target)
+      }
+      val (result, state) = runCommitAndPush(FakeGitHubServer.Config.default, baseDir, forcePush = false)
+      Result.all(
+        List(
+          publishedSha(result) ==== published,
+          FakeGitHubServer.treeRequests(state).map(inlineEntries) ==== Right(
+            List("alias/a.html" -> "A", "docs/a.html" -> "A", "index.html" -> "Index", "page.html" -> "Index")
+          ),
+        )
+      )
+    }
+
+  def testLinkOutsideBaseDir: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val baseDir         = new File(dir, "site")
+      writeFiles(dir, List("site/images/logo.png" -> binaryContent, "outside.png" -> Array[Byte](5)))
+      val _               = createLink(baseDir, "link.png", "../outside.png")
+      val (result, state) = runCommitAndPush(FakeGitHubServer.Config.default, baseDir, forcePush = false)
+      Result.all(
+        List(
+          result.matchPattern { case Left(GitHubError.FileHandling(_, FileError.LinkOutsideBaseDir(_, _, _))) => },
+          changeRequestCount(state) ==== 0,
+        )
+      )
+    }
+
+  /* } #335: Publish a link under its own name */
 
 }
