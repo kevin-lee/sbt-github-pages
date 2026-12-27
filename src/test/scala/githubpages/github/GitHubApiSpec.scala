@@ -50,7 +50,6 @@ object GitHubApiSpec extends Properties {
       testCommitAndPushTreeTooLarge,
     ),
     /* #290: Build the tree incrementally { */
-    example("batchTreeData returns no batch for no tree entry", testBatchTreeDataEmpty),
     property("batchTreeData keeps every tree entry in the same order", testBatchTreeDataKeepsOrder),
     property("batchTreeData puts at most maxEntries entries in each batch", testBatchTreeDataMaxEntries),
     property(
@@ -230,6 +229,9 @@ object GitHubApiSpec extends Properties {
     example("decodeUtf8 returns a text for special but valid UTF-8 bytes", testDecodeUtf8SpecialValid),
     example("decodeUtf8 returns None for each kind of invalid UTF-8 bytes", testDecodeUtf8Invalid),
     /* } #307: Keep the bytes of a text file that is not UTF-8 */
+    /* #313: Remove the code that never runs { */
+    example("commitAndPush0 sends no request and logs the folder when it cannot read a folder", testUnreadableDir),
+    /* } #313: Remove the code that never runs */
   )
 
   implicit val canLog: CanLog = FakeGitHubServer.noOpCanLog
@@ -396,7 +398,13 @@ object GitHubApiSpec extends Properties {
       if (isBlob) TreeDataBlob(path, GitHubApi.blobMode, GitHubApi.blobType, content): TreeData
       else TreeDataSha(path, GitHubApi.blobMode, GitHubApi.blobType, sha): TreeData
 
-  private def genTreeDataList: Gen[List[TreeData]] = genTreeData.list(Range.linear(0, 100))
+  private def genNonEmptyList[A](genA: Gen[A], maxLength: Int): Gen[NonEmptyList[A]] =
+    for {
+      head <- genA
+      tail <- genA.list(Range.linear(0, maxLength - 1))
+    } yield NonEmptyList(head, tail)
+
+  private def genTreeDataList: Gen[NonEmptyList[TreeData]] = genNonEmptyList(genTreeData, 100)
 
   private def genTreeBatchConfig: Gen[Data.TreeBatchConfig] =
     for {
@@ -408,15 +416,11 @@ object GitHubApiSpec extends Properties {
   private def batchSize(batch: NonEmptyList[TreeData]): Long =
     GitHubApi.treeRequestOverheadBytes.toLong + batch.toList.map(GitHubApi.treeDataSize(_).toLong).sum
 
-  def testBatchTreeDataEmpty: Result =
-    GitHubApi.batchTreeData(List.empty[TreeData], GitHubApi.defaultTreeBatchConfig) ====
-      List.empty[NonEmptyList[TreeData]]
-
   def testBatchTreeDataKeepsOrder: Property =
     for {
       treeData        <- genTreeDataList.log("treeData")
       treeBatchConfig <- genTreeBatchConfig.log("treeBatchConfig")
-    } yield GitHubApi.batchTreeData(treeData, treeBatchConfig).flatMap(_.toList) ==== treeData
+    } yield GitHubApi.batchTreeData(treeData, treeBatchConfig).flatten ==== treeData
 
   def testBatchTreeDataMaxEntries: Property =
     for {
@@ -424,7 +428,9 @@ object GitHubApiSpec extends Properties {
       treeBatchConfig <- genTreeBatchConfig.log("treeBatchConfig")
     } yield {
       val batches = GitHubApi.batchTreeData(treeData, treeBatchConfig)
-      Result.all(batches.map(batch => Result.assert(batch.length <= treeBatchConfig.maxEntries).log(s"batch: $batch")))
+      Result.all(
+        batches.toList.map(batch => Result.assert(batch.length <= treeBatchConfig.maxEntries).log(s"batch: $batch"))
+      )
     }
 
   def testBatchTreeDataMaxBytes: Property =
@@ -434,11 +440,13 @@ object GitHubApiSpec extends Properties {
     } yield {
       val batches = GitHubApi.batchTreeData(treeData, treeBatchConfig)
       Result.all(
-        batches.map(batch =>
-          Result
-            .assert(batch.length === 1 || batchSize(batch) <= treeBatchConfig.maxBytes.toLong)
-            .log(s"batch size: ${batchSize(batch).toString}, batch: $batch")
-        )
+        batches
+          .toList
+          .map(batch =>
+            Result
+              .assert(batch.length === 1 || batchSize(batch) <= treeBatchConfig.maxBytes.toLong)
+              .log(s"batch size: ${batchSize(batch).toString}, batch: $batch")
+          )
       )
     }
 
@@ -449,7 +457,7 @@ object GitHubApiSpec extends Properties {
     } yield {
       val batches = GitHubApi.batchTreeData(treeData, treeBatchConfig)
       Result.all(
-        batches.zip(batches.drop(1)).map {
+        batches.toList.zip(batches.tail).map {
           case (batch, nextBatch) =>
             val nextEntrySize = GitHubApi.treeDataSize(nextBatch.head).toLong
             Result
@@ -514,13 +522,13 @@ object GitHubApiSpec extends Properties {
 
   def testBatchTreeDataRealRequestBodyWithinMaxBytes: Property =
     for {
-      treeData <- genJsonSensitiveTreeData.list(Range.linear(0, 50)).log("treeData")
+      treeData <- genNonEmptyList(genJsonSensitiveTreeData, 50).log("treeData")
       maxBytes <- Gen.int(Range.linear(100, 20000)).log("maxBytes")
       baseTree <- Gen.string(Gen.hexit, Range.singleton(40)).option.log("baseTree")
     } yield {
       val batches = GitHubApi.batchTreeData(treeData, Data.TreeBatchConfig(Int.MaxValue, maxBytes))
       Result.all(
-        batches.map { batch =>
+        batches.toList.map { batch =>
           val bodyBytes = realTreeRequestBodyBytes(batch, baseTree)
           Result
             .assert(batch.length === 1 || bodyBytes <= maxBytes.toLong)
@@ -1968,5 +1976,36 @@ object GitHubApiSpec extends Properties {
     )
 
   /* } #307: Keep the bytes of a text file that is not UTF-8 */
+
+  /* #313: Remove the code that never runs { */
+
+  def testUnreadableDir: Result =
+    SbtIo.withTemporaryDirectory { dir =>
+      val baseDir         = new File(dir, "site")
+      val unreadable      = new File(dir, "unreadable")
+      writeFiles(baseDir, List("index.html" -> smallTextContent))
+      SbtIo.createDirectory(unreadable)
+      val isChanged       = unreadable.setReadable(false)
+      val entries         = new AtomicReference(Vector.empty[LogEntry])
+      val (result, state) = runCommitAndPush(
+        FakeGitHubServer.Config.default,
+        baseDir,
+        forcePush = false,
+        log = FakeGitHubServer.logTo(entries),
+        otherDirs = Vector(unreadable),
+      )
+      val expected        =
+        GitHubError.fileHandling("getting all files to update commit dir")(FileError.dirNotReadable(unreadable))
+      Result.all(
+        List(
+          Result.assert(isChanged).log("The test could not make the folder unreadable"),
+          result.leftMap(GitHubError.render) ==== Left(GitHubError.render(expected)),
+          FakeGitHubServer.messagesOf(Level.error, entries) ==== Vector(GitHubError.render(expected)),
+          state.requests ==== Vector.empty[FakeGitHubServer.RecordedRequest],
+        )
+      )
+    }
+
+  /* } #313: Remove the code that never runs */
 
 }

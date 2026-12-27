@@ -93,21 +93,25 @@ object GitHubApi {
     * The size of the request body for each batch (`treeRequestOverheadBytes` plus the `treeDataSize` of each entry)
     * is at most `maxBytes` unless the batch has only one entry.
     */
-  def batchTreeData(treeData: List[TreeData], treeBatchConfig: Data.TreeBatchConfig): List[NonEmptyList[TreeData]] = {
+  def batchTreeData(
+    treeData: NonEmptyList[TreeData],
+    treeBatchConfig: Data.TreeBatchConfig,
+  ): NonEmptyList[NonEmptyList[TreeData]] = {
     val maxEntries = treeBatchConfig.maxEntries.max(1)
     val maxBytes   = treeBatchConfig.maxBytes.toLong
 
     final case class Batch(entriesReversed: NonEmptyList[TreeData], count: Int, bytes: Long)
 
-    val batchesReversed = treeData.foldLeft(List.empty[Batch]) { (acc, entry) =>
-      val size = treeDataSize(entry).toLong
-      acc match {
-        case current :: rest if current.count < maxEntries && current.bytes + size <= maxBytes =>
-          Batch(entry :: current.entriesReversed, current.count + 1, current.bytes + size) :: rest
+    def newBatch(entry: TreeData): Batch =
+      Batch(NonEmptyList.one(entry), 1, treeRequestOverheadBytes.toLong + treeDataSize(entry).toLong)
 
-        case _ =>
-          Batch(NonEmptyList.one(entry), 1, treeRequestOverheadBytes.toLong + size) :: acc
-      }
+    val batchesReversed = treeData.tail.foldLeft(NonEmptyList.one(newBatch(treeData.head))) { (acc, entry) =>
+      val current = acc.head
+      val size    = treeDataSize(entry).toLong
+      if (current.count < maxEntries && current.bytes + size <= maxBytes)
+        NonEmptyList(Batch(entry :: current.entriesReversed, current.count + 1, current.bytes + size), acc.tail)
+      else
+        newBatch(entry) :: acc
     }
     batchesReversed.reverse.map(_.entriesReversed.reverse)
   }
@@ -402,19 +406,6 @@ object GitHubApi {
         )
     )
 
-  private def findBaseTreeCommit[F[_]: Fx: Monad: Temporal: Log](
-    github: GithubAPIs[F],
-    gitHubRepo: Data.GitHubRepo,
-    commitSha: Option[Data.CommitSha],
-    headers: Map[String, String],
-    maxRateLimitWait: Data.MaxRateLimitWait,
-  ): EitherT[F, GitHubError, Option[RefCommit]] =
-    commitSha.flatTraverse(sha =>
-      sendRequest(s"getting the commit ${sha.commitSha}", maxRateLimitWait)(
-        github.gitData.getCommit(gitHubRepo.org.org, gitHubRepo.repo.repo, sha.commitSha, headers)
-      ).map(Option(_))
-    )
-
   /** Gets the SHAs of all the files in the commit, so a file with one of these SHAs does not need an upload.
     * It returns an empty set if GitHub does not return the tree, for example for a commit with no file,
     * because the publish can continue without the SHAs. Then all the files are uploaded.
@@ -473,12 +464,12 @@ object GitHubApi {
     github: GithubAPIs[F],
     gitHubRepo: Data.GitHubRepo,
     baseDir: Data.BaseDir,
-    files: List[File],
+    files: NonEmptyList[File],
     isText: Data.IsText,
     blobShasOnBranch: Set[Data.BlobSha],
     headers: Map[String, String],
     maxRateLimitWait: Data.MaxRateLimitWait,
-  ): EitherT[F, GitHubError, List[TreeData]] = {
+  ): EitherT[F, GitHubError, NonEmptyList[TreeData]] = {
 
     def readBytes(file: File): EitherT[F, GitHubError, Array[Byte]] =
       EitherT(FileF.readBytesFromFile(file, FileF.BufferSize(2048)))
@@ -588,15 +579,14 @@ object GitHubApi {
 
   /** Builds the tree incrementally as GitHub suggests for a large tree.
     * It sends one "Create a tree" request for each batch.
-    * The first request uses `baseTreeSha` as its base tree, and each later request uses the tree created by
-    * the request before it. So the last tree has all the entries.
-    * If `baseTreeSha` is `None`, the last tree has only the given entries, so it replaces the whole branch content.
+    * The first request has no base tree, and each later request uses the tree created by the request before it
+    * as its base tree. So the last tree has all the given entries and nothing else, and it replaces the whole
+    * branch content.
     */
   private def createTreeIncrementally[F[_]: Fx: Temporal: Monad: Log](
     github: GithubAPIs[F],
     gitHubRepo: Data.GitHubRepo,
-    baseTreeSha: Option[String],
-    treeData: List[TreeData],
+    treeData: NonEmptyList[TreeData],
     treeBatchConfig: Data.TreeBatchConfig,
     headers: Map[String, String],
     maxRateLimitWait: Data.MaxRateLimitWait,
@@ -618,7 +608,7 @@ object GitHubApi {
       createTree(
         github,
         gitHubRepo,
-        previousTree.map(_.sha).orElse(baseTreeSha),
+        previousTree.map(_.sha),
         batch.toList,
         headers,
         maxRateLimitWait,
@@ -636,14 +626,14 @@ object GitHubApi {
     }
 
     for {
-      _        <- pureOf(startMessage).log(info).rightT[GitHubError]
-      lastTree <- batches.zipWithIndex.foldLeftM(none[TreeResult]) {
-                    case (previousTree, (batch, index)) =>
-                      createTreeOfBatch(previousTree, batch, index).map(_.some)
-                  }
-      tree     <- lastTree.fold(
-                    createTree(github, gitHubRepo, baseTreeSha, List.empty[TreeData], headers, maxRateLimitWait)
-                  )(tree => pureOf(tree).rightT[GitHubError])
+      _    <- pureOf(startMessage).log(info).rightT[GitHubError]
+      tree <- batches
+                .zipWithIndex
+                .reduceLeftM {
+                  case (batch, index) => createTreeOfBatch(none[TreeResult], batch, index)
+                } {
+                  case (previousTree, (batch, index)) => createTreeOfBatch(previousTree.some, batch, index)
+                }
     } yield tree
   }
 
@@ -679,29 +669,21 @@ object GitHubApi {
     baseDir: Data.BaseDir,
     allFiles: Vector[File],
     isText: Data.IsText,
-    commitSha: Option[Data.CommitSha],
     headers: Map[String, String],
     treeBatchConfig: Data.TreeBatchConfig,
     maxRateLimitWait: Data.MaxRateLimitWait,
   ): EitherT[F, GitHubError, Option[Data.CommitSha]] =
-    if (allFiles.isEmpty) {
-      pureOf(commitSha).rightT[GitHubError]
-    } else {
+    allFiles.toList.toNel.traverse { files =>
       for {
-        parentCommitSha     <-
-          commitSha.fold(
-            fetchHeadCommit(github, commitInfo.gitHubRepo, commitInfo.branch, headers, maxRateLimitWait)
-              .map(ref => Data.CommitSha(ref.`object`.sha))
-          )(sha => pureOf(sha).rightT[GitHubError])
-        maybeBaseTreeCommit <- findBaseTreeCommit(github, commitInfo.gitHubRepo, commitSha, headers, maxRateLimitWait)
-        maybeBaseTreeCommitSha = maybeBaseTreeCommit.map(_.tree.sha)
+        headRef <- fetchHeadCommit(github, commitInfo.gitHubRepo, commitInfo.branch, headers, maxRateLimitWait)
+        parentCommitSha = Data.CommitSha(headRef.`object`.sha)
         blobShasOnBranch <-
           fetchBlobShas(github, commitInfo.gitHubRepo, parentCommitSha, headers, maxRateLimitWait)
         treeDataList     <- createTreeDataList(
                               github,
                               commitInfo.gitHubRepo,
                               baseDir,
-                              allFiles.toList,
+                              files,
                               isText,
                               blobShasOnBranch,
                               headers,
@@ -710,7 +692,6 @@ object GitHubApi {
         treeResult       <- createTreeIncrementally(
                               github,
                               commitInfo.gitHubRepo,
-                              maybeBaseTreeCommitSha,
                               treeDataList,
                               treeBatchConfig,
                               headers,
@@ -725,7 +706,7 @@ object GitHubApi {
                               headers,
                               maxRateLimitWait,
                             )
-      } yield Data.CommitSha(refCommit.sha).some
+      } yield Data.CommitSha(refCommit.sha)
     }
 
   @SuppressWarnings(Array("org.wartremover.warts.ImplicitParameter"))
@@ -765,7 +746,6 @@ object GitHubApi {
                    baseDir,
                    allFiles,
                    isText,
-                   none[Data.CommitSha],
                    headers,
                    treeBatchConfig,
                    maxRateLimitWait,
