@@ -29,6 +29,10 @@ object GitHubErrorSpec extends Properties {
     example("GitHubError.render(SiteDirNotFound) names the folder and the setting", testRenderSiteDirNotFound),
     example("GitHubError.render(NoFilesToPublish) names the folder and the settings", testRenderNoFilesToPublish),
     example(
+      "GitHubError.render(GitHubRepoNotSet) names the settings and shows their values",
+      testRenderGitHubRepoNotSet,
+    ),
+    example(
       "GitHubError.render(ConnectionFailure) reports the request and the exception without the stack trace",
       testRenderConnectionFailure,
     ),
@@ -129,6 +133,15 @@ object GitHubErrorSpec extends Properties {
       .and(Result.assert(rendered.contains("kevin-lee/sbt-github-pages")))
       .log(s"rendered=$rendered")
   }
+
+  def testRenderGitHubRepoNotSet: Result =
+    GitHubError.render(
+      GitHubError.gitHubRepoNotSet(Data.GitHubRepo(Data.GitHubRepo.Org("kevin-lee"), Data.GitHubRepo.Repo("")))
+    ) ==== "GitHubError: The GitHub repo to publish to is not known, " +
+      "because gitHubPagesOrgName or gitHubPagesRepoName is empty " +
+      "(gitHubPagesOrgName: 'kevin-lee', gitHubPagesRepoName: ''). " +
+      "By default, the plugin gets both from the URL of the Git remote `origin` if it is a github.com URL. " +
+      "Check the URL with `git remote get-url origin`, or set both gitHubPagesOrgName and gitHubPagesRepoName."
 
   def testRenderConnectionFailure: Result =
     GitHubError.render(

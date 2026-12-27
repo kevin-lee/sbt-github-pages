@@ -8,17 +8,30 @@ import githubpages.github.Data
   */
 private[githubpages] object GitRemote {
 
-  private val identifier  = """([^\/]+?)"""
-  private val GitHubHttps = s"https://github.com/$identifier/$identifier(?:\\.git)?".r
-  private val GitHubGit   = s"git://github.com:$identifier/$identifier(?:\\.git)?".r
-  private val GitHubSsh   = s"git@github.com:$identifier/$identifier(?:\\.git)?".r
+  /** The org, the repo and what can come after them. The case of the names stays as it is. */
+  private val orgAndRepo = """([^/]+)/([^/]+?)(?:\.git)?/?"""
 
-  /** Gets the GitHub organization (or user) and the repository from the URL of a Git remote */
+  /** For example, `https://github.com/org/repo`, `https://user@github.com/org/repo.git` and `ssh://git@github.com:22/org/repo` */
+  private val GitHubUrl = raw"(?i:(?:https?|git|ssh)://(?:[^/]*@)?github\.com(?::\d+)?)/$orgAndRepo".r
+
+  /** GitHub's host for SSH over the HTTPS port. For example, `ssh://git@ssh.github.com:443/org/repo.git` */
+  private val GitHubSshOverHttpsPort = raw"(?i:ssh://(?:[^/]*@)?ssh\.github\.com(?::\d+)?)/$orgAndRepo".r
+
+  /** For example, `git@github.com:org/repo.git` */
+  private val GitHubScpLike = raw"(?i:(?:[^/:]*@)?github\.com):/?$orgAndRepo".r
+
+  /** For example, `git://github.com:org/repo.git` */
+  private val GitHubGitWithColon = raw"(?i:git://github\.com):$orgAndRepo".r
+
+  /** Gets the GitHub organization (or user) and the repository from the URL of a Git remote.
+    * The case of the scheme and the host does not matter.
+    */
   def parseUrl(remoteUrl: String): Option[Data.GitHubRepo] =
     remoteUrl match {
-      case GitHubHttps(org, repo) => gitHubRepo(org, repo).some
-      case GitHubGit(org, repo) => gitHubRepo(org, repo).some
-      case GitHubSsh(org, repo) => gitHubRepo(org, repo).some
+      case GitHubUrl(org, repo) => gitHubRepo(org, repo).some
+      case GitHubSshOverHttpsPort(org, repo) => gitHubRepo(org, repo).some
+      case GitHubScpLike(org, repo) => gitHubRepo(org, repo).some
+      case GitHubGitWithColon(org, repo) => gitHubRepo(org, repo).some
       case _ => none[Data.GitHubRepo]
     }
 

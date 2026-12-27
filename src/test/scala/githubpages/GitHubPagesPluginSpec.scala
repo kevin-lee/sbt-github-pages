@@ -44,6 +44,10 @@ object GitHubPagesPluginSpec extends Properties {
       testCheckSiteDirOnlyIgnoredDirs,
     ),
     /* } #305: Check the site folder before publishing */
+    /* #311: Check the org name and the repo name before publishing { */
+    property("checkGitHubRepo accepts an org name and a repo name", testCheckGitHubRepo),
+    property("checkGitHubRepo fails with GitHubRepoNotSet when a name is empty or blank", testCheckGitHubRepoBlank),
+    /* } #311: Check the org name and the repo name before publishing */
   )
 
   def testReturnRight: Property =
@@ -201,5 +205,33 @@ object GitHubPagesPluginSpec extends Properties {
     checkSiteDirWith(List(".nojekyll", "target/a.html", "docs/bin/b.html", ".cache/c.html"))(noFilesToPublish)
 
   /* } #305: Check the site folder before publishing */
+
+  /* #311: Check the org name and the repo name before publishing { */
+
+  private def genName: Gen[String] = Gen.string(Gen.alphaNum, Range.linear(1, 20))
+
+  private def genBlank: Gen[String] = Gen.string(Gen.element1(' ', '\t'), Range.linear(0, 3))
+
+  private def gitHubRepo(org: String, repo: String): Data.GitHubRepo =
+    Data.GitHubRepo(Data.GitHubRepo.Org(org), Data.GitHubRepo.Repo(repo))
+
+  def testCheckGitHubRepo: Property =
+    for {
+      org  <- genName.log("org")
+      repo <- genName.log("repo")
+    } yield GitHubPagesPlugin.checkGitHubRepo(gitHubRepo(org, repo)) ==== Right(())
+
+  def testCheckGitHubRepoBlank: Property =
+    for {
+      org   <- genName.log("org")
+      repo  <- genName.log("repo")
+      blank <- genBlank.log("blank")
+    } yield Result.all(
+      List(gitHubRepo(blank, repo), gitHubRepo(org, blank), gitHubRepo(blank, blank)).map(invalidRepo =>
+        GitHubPagesPlugin.checkGitHubRepo(invalidRepo) ==== Left(GitHubError.gitHubRepoNotSet(invalidRepo))
+      )
+    )
+
+  /* } #311: Check the org name and the repo name before publishing */
 
 }
