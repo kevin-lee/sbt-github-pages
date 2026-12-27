@@ -117,12 +117,14 @@ object Data {
   private def endsWithIgnoreCase(name: String, suffix: String): Boolean =
     name.regionMatches(true, name.length - suffix.length, suffix, 0, suffix.length)
 
-  /** Accepts a small enough file with an accepted extension. The case of the extension does not matter. */
+  /** Accepts a file with an accepted extension when the file is not longer than `maxLength`.
+    * The case of the extension does not matter.
+    */
   final case class IsText(blobConfig: BlobConfig) extends ((File, Array[Byte]) => Boolean) {
 
     override def apply(file: File, bytes: Array[Byte]): Boolean =
       blobConfig.acceptedExtensions.exists(extension => endsWithIgnoreCase(file.getName, extension)) &&
-        bytes.length < blobConfig.maxLength
+        bytes.length <= blobConfig.maxLength
 
     override lazy val toString: String =
       s"""${scala.runtime.ScalaRunTime._toString(this)}
@@ -130,7 +132,7 @@ object Data {
          |  can be a text based blob when committing.
          |  It is a text one if the follow two conditions are met.
          |    - The filename ends with one of these extensions. ${blobConfig.acceptedExtensions.mkString("[", ",", "]")}
-         |    - the byte length (Array[Byte].length) of the file is less than ${blobConfig.maxLength}
+         |    - the byte length (Array[Byte].length) of the file is not greater than ${blobConfig.maxLength}
          |""".stripMargin
 
   }

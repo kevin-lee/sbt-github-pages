@@ -17,7 +17,7 @@ object DataSpec extends Properties {
   override def tests: List[Test] = List(
     example("Data.IsText is true for an accepted extension and a short enough file", testIsTextTrue),
     example("Data.IsText is false when the extension is not accepted", testIsTextUnacceptedExtension),
-    example("Data.IsText is false when the file is not shorter than maxLength", testIsTextTooLong),
+    example("Data.IsText is false when the file is longer than maxLength", testIsTextTooLong),
     example("Data.IsText ignores the case of the file extension", testIsTextCaseInsensitive),
     example("Data.IsText is true only when the file name ends with the extension", testIsTextOnlyAtTheEnd),
     /* #319: Ignore the case of the extensions in gitHubPagesAcceptedTextExtensions { */
@@ -28,6 +28,10 @@ object DataSpec extends Properties {
     property("Data.IsText accepts a file when the extensions differ only in case", testExtensionsDifferentInCase),
     example("Data.IsText does not depend on the language of the machine", testIsTextInTurkish),
     /* } #319: Ignore the case of the extensions in gitHubPagesAcceptedTextExtensions */
+    /* #329: Accept a file of exactly gitHubPagesAcceptedTextMaxLength bytes as text { */
+    property("Data.IsText accepts a file only when it is not longer than maxLength", testIsTextMaxLength),
+    example("Data.IsText.toString says that the length must not be greater than maxLength", testIsTextToString),
+    /* } #329: Accept a file of exactly gitHubPagesAcceptedTextMaxLength bytes as text */
     example("Data.TreeResultSha.fromTreeResult takes the sha of the TreeResult", testTreeResultSha),
     example("Data.GitHubApiConfig.toGithubConfig(default) is GithubConfig.default", testToGithubConfigDefault),
     example("Data.GitHubApiConfig.toGithubConfig(custom) keeps the custom values", testToGithubConfigCustom),
@@ -43,7 +47,7 @@ object DataSpec extends Properties {
     Result.assert(!Data.IsText(blobConfig)(new File("logo.png"), Array.fill[Byte](9)(0)))
 
   def testIsTextTooLong: Result =
-    Result.assert(!Data.IsText(blobConfig)(new File("README.md"), Array.fill[Byte](10)(0)))
+    Result.assert(!Data.IsText(blobConfig)(new File("README.md"), Array.fill[Byte](11)(0)))
 
   def testIsTextCaseInsensitive: Result =
     Result.assert(Data.IsText(blobConfig)(new File("INDEX.HTML"), Array.fill[Byte](1)(0)))
@@ -89,6 +93,27 @@ object DataSpec extends Properties {
   }
 
   /* } #319: Ignore the case of the extensions in gitHubPagesAcceptedTextExtensions */
+
+  /* #329: Accept a file of exactly gitHubPagesAcceptedTextMaxLength bytes as text { */
+
+  def testIsTextMaxLength: Property =
+    for {
+      maxLength <- Gen.int(Range.linear(0, 1000)).log("maxLength")
+    } yield {
+      val isText = Data.IsText(Data.BlobConfig(Set(".md"), maxLength))
+      List(maxLength, maxLength + 1)
+        .map(length => isText(new File("README.md"), Array.fill[Byte](length)(0))) ==== List(true, false)
+    }
+
+  @SuppressWarnings(Array("org.wartremover.warts.ToString"))
+  def testIsTextToString: Result = {
+    val description = Data.IsText(blobConfig).toString
+    Result
+      .assert(description.contains("the byte length (Array[Byte].length) of the file is not greater than 10"))
+      .log(s"description: $description")
+  }
+
+  /* } #329: Accept a file of exactly gitHubPagesAcceptedTextMaxLength bytes as text */
 
   def testTreeResultSha: Result =
     Data.TreeResultSha.fromTreeResult(TreeResult("some-sha", "some-url", List.empty, None)) ====
